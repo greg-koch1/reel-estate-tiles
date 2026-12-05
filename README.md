@@ -1,0 +1,73 @@
+# Reel Estate map tiles
+
+Weekly-built [PMTiles](https://github.com/protomaps/PMTiles) archives of Colorado's static map layers for
+[Reel Estate](https://greg-koch1.github.io/Reel-Estate/), published at **https://greg-koch1.github.io/reel-estate-tiles/**.
+The app reads `tiles.json` there, then fetches only the parts of each archive it needs with HTTP byte ranges.
+
+The tiles live in their own repository because each repository has one Pages site, deployed whole. The app's site redeploys every hour
+for its data files, which would re-upload the tiles each time and change every file's ETag, so browsers would throw away their cached
+tiles hourly. This site changes once a week and is on the same `greg-koch1.github.io` origin as the app, so no CORS setup is needed.
+
+## Archives
+
+| Archive | Layers | Zooms | Source |
+|---|---|---|---|
+| `streams` | `flowlines`: every NHDPlus HR flowline (gnis_name, fcode, slope, qama, streamorde). Small unnamed ones (order 1–2) start at zoom 13 | 9–14 | USGS NHDPlus HR |
+| `temps` | `temps`: modeled August stream temperature (s1_93_11, gnis_name) | 8–13 | USFS NorWeST |
+| `trails` | `usfs`, `nps`, `tnm` trails and `mvum` forest roads, with the fields the app reads | 9–14 | USFS, NPS, USGS |
+| `land` | `sma`: surface management agency (ADMIN_AGENCY_CODE, ADMIN_UNIT_NAME), simplified to about 2 m | 5–13 | BLM |
+| `cpw` | `cutthroat` and `native` habitat, `regs_streams`, `regs_lakes`, `regs_properties`, `regs_ends`, `cpw_land` (PropName, PropType, CPW_URL) | 6–14 (habitat and regulations from 7) | CPW |
+| `wildlife` | `wildlife`: the app's 33 CPW species layers in one, each feature tagged with its CPW layer id `lid` (mule deer left out of 34 and 40) | 5–12 | CPW |
+
+Field names keep their original case. File names carry the build's UTC date and time (`streams-20261207-1117.pmtiles`), so a browser never mixes two builds.
+
+`tiles.json`:
+
+```json
+{"v": 1, "built": "2026-12-07T11:17:00.000Z",
+ "archives": {"streams": {"file": "streams-20261207-1117.pmtiles", "bytes": 218170000, "minzoom": 9, "maxzoom": 14, "bounds": [-109.1, 36.95, -102, 41.05],
+   "title": "Streams", "about": "…", "attribution": "USGS NHDPlus High Resolution", "built": "2026-12-07T11:17:00.000Z",
+   "layers": {"flowlines": {"count": 1014686, "fields": ["fcode", "gnis_name", "qama", "slope", "streamorde"], "source": "https://hydro.nationalmap.gov/…/MapServer/3"}}}, …},
+ "status": {"streams": {"state": "built", "seconds": 412}, "temps": {"state": "kept", "why": "temps: HTTP 500"}, …}}
+```
+
+`status` says what happened to each archive this run: `built`; `kept` (a source failed, came back empty, or shrank by more than half,
+so last week's archive was copied over, and its entry keeps its own `built` date); `current` (not rebuilt in a partial run); or `missing`
+(failed with nothing to keep, so it's left out of `archives`).
+
+## How it runs
+
+`.github/workflows/tiles.yml`, every Monday at 4:17 am Denver time, by hand from the Actions tab, and on pushes that change the build:
+
+1. **build:** builds tippecanoe 2.79.0 (cached), runs the offline tests, then `node build/tiles.mjs --out _site`. Each layer is
+   downloaded by object id in batches through the agencies' ArcGIS REST services (the million streams are listed one 0.5° cell at a
+   time) and handed to tippecanoe. About 15 minutes.
+2. **deploy:** publishes `_site` to Pages.
+3. **check:** `build/check.mjs` opens the site in Chrome and reads every archive back with the browser's own `fetch` and byte ranges:
+   header, metadata, root directory, the last bytes of the file, and the tile at Big South trailhead on the Cache la Poudre. It fails
+   the run if a range comes back wrong (not 206, compressed, or the wrong length) or the archive doesn't read. The run's summary page
+   shows what it found. It also pushes an empty commit when the repository has been quiet for 45 days, since GitHub pauses scheduled
+   workflows after 60 days without activity.
+
+To rebuild only some archives, run the workflow by hand with, for example, `land,cpw`; the others are copied from the site as they are.
+
+## Running it locally
+
+```sh
+node build/tiles.mjs --out _site                     # needs tippecanoe on the PATH (or TIPPECANOE=/path/to/tippecanoe)
+TIPPECANOE=/path/to/tippecanoe node --test test/tiles.test.mjs
+node build/check.mjs https://greg-koch1.github.io/reel-estate-tiles/   # needs: npm install --no-save playwright
+```
+
+The tests use stand-in services and a stand-in site (`test/fixtures.mjs`), build all six archives with the real tippecanoe, and read
+them back with `build/pmtiles-read.mjs` (a small PMTiles and vector-tile reader, checked against `tippecanoe-decode`). With Playwright
+installed they also run the browser check against a local server, including servers that ignore ranges or compress them.
+
+## Sources and terms
+
+- Streams: USGS NHDPlus High Resolution, public domain. Stream temperatures: USDA Forest Service NorWeST.
+- Trails and roads: USDA Forest Service trails and Motor Vehicle Use Map, National Park Service trails, USGS National Digital Trails.
+- Land status: Bureau of Land Management Surface Management Agency data, public domain. BLM asks to be cited and for changes to be
+  described: the boundaries here are simplified to about 2 m. These data are neither legal documents nor land surveys.
+- Habitat, special regulations, public access properties and wildlife: Colorado Parks and Wildlife. These maps are a product and property
+  of CPW; interpret them with care, and they do not replace field studies.

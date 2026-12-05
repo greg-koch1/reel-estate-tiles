@@ -1,0 +1,267 @@
+// Offline tests of the tiles build: stand-in ArcGIS services and tiles site (test/fixtures.mjs), the real tippecanoe (TIPPECANOE, or on
+// the PATH), and every archive read back with build/pmtiles-read.mjs. The browser check (build/check.mjs) runs against a local server
+// too when Playwright and a Chromium are installed.
+//   TIPPECANOE=/path/to/tippecanoe node --test test/
+import {test, before, after} from 'node:test';
+import assert from 'node:assert/strict';
+import {mkdtempSync, readFileSync, existsSync, readdirSync, statSync, rmSync} from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import http from 'node:http';
+import zlib from 'node:zlib';
+import {execFileSync} from 'node:child_process';
+import {run, ARCHIVES, WILD} from '../build/tiles.mjs';
+import {Archive, fileReader, decodeTile, tileAt, distance, covers, zxyToTileId, tileIdToZxy} from '../build/pmtiles-read.mjs';
+import {layers, arcgis, site, both, SPOT} from './fixtures.mjs';
+
+const TC = process.env.TIPPECANOE || 'tippecanoe';
+const BASE = 'https://tiles.test/reel-estate-tiles/';
+const NO_DEER = "ACTIVITYCO IS NULL OR ACTIVITYCO NOT LIKE 'MD%'";
+const tmp = mkdtempSync(path.join(os.tmpdir(), 'tiles-test-'));
+const dir = n => path.join(tmp, n);
+const quiet = () => {};
+const DAY = (d, h = 11) => Date.UTC(2026, 11, d, h, 17);
+const build = (name, o) => run({out: dir(name), site: BASE, tippecanoe: TC, log: quiet, retryMs: 1, quiet: true, ...o});
+const open = (where, m, name) => new Archive(fileReader(path.join(where, m.archives[name].file)));
+async function tileAtSpot(ar, z, ll = SPOT) {
+  const t = tileAt(ll[0], ll[1], z), raw = await ar.tile(z, t.x, t.y);
+  return raw ? decodeTile(raw) : null;
+}
+const near = (L, z, ll = SPOT) => L.features.map(f => ({f, m: distance(f, ...pt(z, L.extent, ll)) * tileAt(ll[0], ll[1], z, L.extent).metersPerUnit})).sort((a, b) => a.m - b.m);
+const pt = (z, extent, ll = SPOT) => { const t = tileAt(ll[0], ll[1], z, extent); return [t.px, t.py]; };
+
+let m1, svc1;
+before(async () => {
+  svc1 = arcgis(layers());
+  m1 = await build('one', {fetchFn: both(BASE, svc1, site(BASE, null)), now: DAY(7)});
+});
+after(() => rmSync(tmp, {recursive: true, force: true}));
+
+test('tile ids follow the PMTiles Hilbert order', () => {
+  assert.deepEqual([[0, 0, 0], [1, 0, 0], [1, 0, 1], [1, 1, 1], [1, 1, 0], [2, 0, 0]].map(a => zxyToTileId(...a)), [0, 1, 2, 3, 4, 5]);
+  for (const z of [3, 9, 14, 20]) for (let i = 0; i < 50; i++) {
+    const n = 2 ** z, x = Math.floor(Math.random() * n), y = Math.floor(Math.random() * n);
+    assert.deepEqual(tileIdToZxy(zxyToTileId(z, x, y)), [z, x, y]);
+  }
+});
+
+test('first build: six dated archives, tiles.json and the page', () => {
+  assert.deepEqual(Object.keys(m1.archives), ['streams', 'temps', 'trails', 'land', 'cpw', 'wildlife']);
+  assert.equal(m1.built, '2026-12-07T11:17:00.000Z');
+  const files = readdirSync(dir('one')).sort();
+  assert.deepEqual(files, ['.nojekyll', 'cpw-20261207-1117.pmtiles', 'index.html', 'land-20261207-1117.pmtiles', 'streams-20261207-1117.pmtiles', 'temps-20261207-1117.pmtiles',
+    'tiles.json', 'trails-20261207-1117.pmtiles', 'wildlife-20261207-1117.pmtiles']);
+  assert.deepEqual(JSON.parse(readFileSync(dir('one') + '/tiles.json', 'utf8')), m1);
+  const zooms = {streams: [9, 14], temps: [8, 13], trails: [9, 14], land: [5, 13], cpw: [6, 14], wildlife: [5, 12]};
+  for (const [n, a] of Object.entries(m1.archives)) {
+    assert.equal(m1.status[n].state, 'built', n);
+    assert.equal(a.bytes, statSync(path.join(dir('one'), a.file)).size, n);
+    assert.deepEqual([a.minzoom, a.maxzoom], zooms[n], n);
+    assert.ok(a.bounds[0] > -109.2 && a.bounds[2] < -101.9 && a.bounds[1] > 36.9 && a.bounds[3] < 41.1, `${n} bounds ${a.bounds}`);
+    assert.equal(a.built, m1.built);
+    assert.ok(!('state' in a) && !('why' in a) && !('seconds' in a), n);
+  }
+  const count = Object.fromEntries(Object.entries(m1.archives).map(([n, a]) => [n, Object.fromEntries(Object.entries(a.layers).map(([k, v]) => [k, v.count]))]));
+  assert.deepEqual(count, {streams: {flowlines: 5}, temps: {temps: 2}, trails: {usfs: 1, nps: 1, tnm: 19, mvum: 1}, land: {sma: 2},
+    cpw: {cutthroat: 1, native: 1, cpw_land: 1, regs_streams: 1, regs_lakes: 1, regs_properties: 1, regs_ends: 2}, wildlife: {wildlife: 33}});
+  assert.deepEqual(m1.archives.land.layers.sma.fields, ['ADMIN_AGENCY_CODE', 'ADMIN_UNIT_NAME']);
+  assert.deepEqual(m1.archives.cpw.layers.cutthroat.fields, []);
+  assert.deepEqual(m1.archives.cpw.layers.regs_streams.fields, ['REGULATION', 'WATERNAME']);
+  assert.deepEqual(m1.archives.wildlife.layers.wildlife.fields, ['lid']);
+  assert.equal(m1.archives.wildlife.layers.wildlife.parts, 33);
+  assert.equal(m1.archives.wildlife.layers.wildlife.source, 'https://services5.arcgis.com/ttNGmDvKQA7oeDQ3/ArcGIS/rest/services/CPWSpeciesData/FeatureServer');
+  assert.equal(m1.archives.wildlife.layers.wildlife.edited, '2026-11-30T00:00:00.000Z');
+  assert.equal(m1.archives.streams.layers.flowlines.edited, undefined);
+  assert.match(m1.archives.cpw.note, /product and property of Colorado Parks and Wildlife/);
+  const html = readFileSync(dir('one') + '/index.html', 'utf8');
+  for (const a of Object.values(m1.archives)) assert.ok(html.includes(`href="${a.file}"`), a.file);
+  assert.match(html, /neither legal documents nor land surveys/);
+  assert.doesNotMatch(html, /Not available this week/);
+});
+
+test('streams: every flowline, small unnamed ones from zoom 13, listed cell by cell', async () => {
+  const ar = open(dir('one'), m1, 'streams'), meta = await ar.metadata();
+  assert.equal(meta.name, 'Reel Estate: Streams');
+  assert.equal(meta.attribution, 'USGS NHDPlus High Resolution');
+  const z14 = (await tileAtSpot(ar, 14)).flowlines, best = near(z14, 14)[0];
+  assert.equal(best.f.properties.gnis_name, 'Cache la Poudre River');
+  assert.ok(best.m < 60, `${best.m} m`);
+  assert.deepEqual(Object.keys(best.f.properties).sort(), ['fcode', 'gnis_name', 'qama', 'slope', 'streamorde']);
+  assert.equal(best.f.properties.qama, 120.5);
+  const small = L => L.features.filter(f => f.properties.streamorde === 1).length;
+  assert.equal(small(z14), 1);
+  assert.equal(small((await tileAtSpot(ar, 13)).flowlines), 1);
+  const z12 = (await tileAtSpot(ar, 12)).flowlines;
+  assert.equal(small(z12), 0);
+  assert.ok(z12.features.some(f => f.properties.gnis_name === 'Cache la Poudre River'));
+  assert.equal((await tileAtSpot(ar, 9)).flowlines.features.filter(f => f.properties.streamorde === 1).length, 0);
+  const listed = svc1.log.filter(r => r.key === 'flowlines' && r.idsOnly);
+  assert.equal(listed.length, 135);
+  assert.equal(await ar.tile(15, 0, 0), null);
+});
+
+test('temperatures: only modeled segments', async () => {
+  assert.ok(svc1.log.some(r => r.key === 'temps' && r.idsOnly && r.where === 's1_93_11 > -50'));
+  const L = (await tileAtSpot(open(dir('one'), m1, 'temps'), 13)).temps;
+  assert.equal(near(L, 13)[0].f.properties.s1_93_11, 11.8);
+});
+
+test('trails: four layers with the fields the app reads', async () => {
+  const t = await tileAtSpot(open(dir('one'), m1, 'trails'), 14);
+  assert.deepEqual(Object.keys(t).sort(), ['mvum', 'usfs']);
+  assert.equal(near(t.usfs, 14)[0].f.properties.trail_name, 'BIG SOUTH');
+  const road = t.mvum.features[0].properties;
+  assert.equal(road.operationalmaintlevel, '3 - SUITABLE FOR PASSENGER CARS');
+  assert.equal(road.passengervehicle_datesopen, '07/01-11/15');
+  assert.ok(!('atv' in road), 'empty fields are left out');
+  const tnm = svc1.log.find(r => r.key === 'tnm' && r.ids);
+  assert.equal(tnm.outFields, ARCHIVES.trails.layers[2].fields);
+});
+
+test('land: the agency under the spot, holes respected, one feature per request', async () => {
+  const ar = open(dir('one'), m1, 'land'), L = (await tileAtSpot(ar, 13)).sma, [px, py] = pt(13, L.extent);
+  const hit = L.features.filter(f => covers(f, px, py));
+  assert.equal(hit.length, 1);
+  assert.deepEqual(hit[0].properties, {ADMIN_AGENCY_CODE: 'USFS', ADMIN_UNIT_NAME: 'Canyon Lakes Ranger District'});
+  const hole = [-105.775, 40.65], H = (await tileAtSpot(ar, 13, hole)).sma, [hx, hy] = pt(13, H.extent, hole);
+  assert.equal(H.features.filter(f => covers(f, hx, hy)).length, 0);
+  const posts = svc1.log.filter(r => r.key === 'sma' && r.ids);
+  assert.equal(posts.length, 2);
+  assert.ok(posts.every(r => !r.ids.includes(',')));
+});
+
+test('cpw: habitat and regulations from zoom 7, ArcGIS fields cleaned out', async () => {
+  const ar = open(dir('one'), m1, 'cpw');
+  const z6 = await tileAtSpot(ar, 6);
+  assert.deepEqual(Object.keys(z6), ['cpw_land']);
+  assert.equal(z6.cpw_land.features[0].properties.PropName, 'Watson Lake SWA');
+  const z14 = await tileAtSpot(ar, 14), [px, py] = pt(14, z14.cutthroat.extent);
+  assert.ok(z14.cutthroat.features.some(f => covers(f, px, py)));
+  assert.deepEqual(z14.cutthroat.features[0].properties, {});
+  assert.deepEqual(Object.keys(z14.regs_streams.features[0].properties).sort(), ['REGULATION', 'WATERNAME']);
+  assert.equal(z14.regs_ends.features[0].type, 1);
+  assert.ok((await tileAtSpot(ar, 7)).regs_streams);
+});
+
+test('wildlife: one layer tagged with the CPW layer id, mule deer left out', async () => {
+  for (const lid of WILD) {
+    const r = svc1.log.find(x => x.key === `wild${lid}` && x.idsOnly);
+    assert.equal(r.where, lid === 34 || lid === 40 ? NO_DEER : '1=1', String(lid));
+  }
+  const ar = open(dir('one'), m1, 'wildlife'), lids = [];
+  const a = tileAt(-109.1, 41.05, 5), b = tileAt(-102.0, 36.95, 5);
+  for (let x = a.x; x <= b.x; x++) for (let y = a.y; y <= b.y; y++) {
+    const raw = await ar.tile(5, x, y);
+    if (raw) for (const f of decodeTile(raw).wildlife.features) { assert.deepEqual(Object.keys(f.properties), ['lid']); lids.push(f.properties.lid); }
+  }
+  assert.deepEqual([...new Set(lids)].sort((p, q) => p - q), [...WILD].sort((p, q) => p - q));
+  assert.equal(lids.filter(l => l === 34).length, 1);
+  const z12 = (await tileAtSpot(ar, 12)).wildlife, [px, py] = pt(12, z12.extent);
+  assert.deepEqual(z12.features.filter(f => covers(f, px, py)).map(f => f.properties.lid), [33]);
+});
+
+test('the decoder agrees with tippecanoe-decode', {skip: !existsSync(path.join(path.dirname(TC), 'tippecanoe-decode')) && 'no tippecanoe-decode'}, async () => {
+  for (const [name, z] of [['streams', 14], ['trails', 14], ['land', 13], ['cpw', 14], ['wildlife', 12]]) {
+    const t = tileAt(SPOT[0], SPOT[1], z), file = path.join(dir('one'), m1.archives[name].file);
+    const theirs = JSON.parse(execFileSync(path.join(path.dirname(TC), 'tippecanoe-decode'), [file, String(z), String(t.x), String(t.y)], {encoding: 'utf8'}));
+    const ours = decodeTile(await new Archive(fileReader(file)).tile(z, t.x, t.y));
+    for (const L of theirs.features) {
+      const mine = ours[L.properties.layer];
+      assert.ok(mine, `${name}/${L.properties.layer}`);
+      assert.deepEqual(mine.features.map(f => f.properties), L.features.map(f => f.properties), `${name}/${L.properties.layer}`);
+      assert.deepEqual(mine.features.map(f => f.type), L.features.map(f => ({Point: 1, MultiPoint: 1, LineString: 2, MultiLineString: 2, Polygon: 3, MultiPolygon: 3})[f.geometry.type]));
+    }
+    assert.equal(Object.keys(ours).length, theirs.features.length, name);
+  }
+});
+
+let m2;
+test('a failing or shrunken source keeps the archive published last time', async () => {
+  const svc = arcgis(layers(), {fail: {temps: 500, sma: 'Unable to complete operation.'}, only: {flowlines: [1, 3]}});
+  m2 = await build('two', {fetchFn: both(BASE, svc, site(BASE, dir('one'))), now: DAY(14)});
+  assert.deepEqual(Object.fromEntries(Object.entries(m2.status).map(([n, s]) => [n, s.state])),
+    {streams: 'kept', temps: 'kept', trails: 'built', land: 'kept', cpw: 'built', wildlife: 'built'});
+  assert.equal(m2.status.streams.why, '2 features, down from 5 last time');
+  assert.equal(m2.status.temps.why, 'HTTP 500');
+  assert.equal(m2.status.land.why, 'ArcGIS error 400: Unable to complete operation.');
+  for (const n of ['streams', 'temps', 'land']) {
+    assert.deepEqual(m2.archives[n], m1.archives[n], n);
+    assert.ok(readFileSync(path.join(dir('two'), m2.archives[n].file)).equals(readFileSync(path.join(dir('one'), m1.archives[n].file))), n);
+  }
+  assert.equal(m2.archives.trails.file, 'trails-20261214-1117.pmtiles');
+  assert.equal(svc.log.filter(r => r.key === 'temps').length, 3, 'tried three times');
+  assert.equal(readdirSync(dir('two')).filter(f => f.endsWith('.pmtiles')).length, 6);
+  const html = readFileSync(dir('two') + '/index.html', 'utf8');
+  assert.match(html, /streams-20261207-1117\.pmtiles/);
+  assert.match(html, /trails-20261214-1117\.pmtiles/);
+});
+
+test('--only rebuilds one archive and copies the rest as they are', async () => {
+  const m3 = await build('three', {fetchFn: both(BASE, arcgis(layers()), site(BASE, dir('two'))), now: DAY(15), only: ['land']});
+  assert.equal(m3.status.land.state, 'built');
+  assert.equal(m3.archives.land.file, 'land-20261215-1117.pmtiles');
+  for (const n of ['streams', 'temps', 'trails', 'cpw', 'wildlife']) {
+    assert.equal(m3.status[n].state, 'current', n);
+    assert.deepEqual(m3.archives[n], m2.archives[n], n);
+    assert.ok(existsSync(path.join(dir('three'), m2.archives[n].file)), n);
+  }
+  await assert.rejects(build('bad', {fetchFn: arcgis(layers()), only: ['rivers']}), /no archive named rivers/);
+});
+
+test('a first build with a broken source leaves that archive out', async () => {
+  const m = await build('four', {fetchFn: both(BASE, arcgis(layers(), {fail: {wild147: 500}}), site(BASE, null)), now: DAY(7)});
+  assert.equal(m.status.wildlife.state, 'missing');
+  assert.equal(m.status.wildlife.why, 'HTTP 500');
+  assert.ok(!m.archives.wildlife);
+  assert.equal(Object.keys(m.archives).length, 5);
+  assert.match(readFileSync(dir('four') + '/index.html', 'utf8'), /Not available this week:<\/p><ul><li>wildlife: /);
+});
+
+test('a busy service is tried again', async () => {
+  const m = await build('five', {fetchFn: both(BASE, arcgis(layers(), {fail: {usfs: {times: 2, status: 503}}}), site(BASE, null)), now: DAY(7), only: ['trails']});
+  assert.equal(m.status.trails.state, 'built');
+  assert.equal(m.archives.trails.layers.usfs.count, 1);
+});
+
+// ---------- the browser check, against a local server ----------
+function serve(root, mode) {
+  const srv = http.createServer((req, res) => {
+    const rel = decodeURIComponent(new URL(req.url, 'http://x').pathname.replace(/^\/reel-estate-tiles\//, '')) || 'index.html', file = path.join(root, rel);
+    if (!existsSync(file) || statSync(file).isDirectory()) { res.writeHead(404); res.end(); return; }
+    const buf = readFileSync(file), type = /\.json$/.test(file) ? 'application/json' : /\.html$/.test(file) ? 'text/html' : 'application/octet-stream';
+    const r = /^bytes=(\d+)-(\d+)$/.exec(req.headers.range || '');
+    if (!r || mode === 'no ranges') { res.writeHead(200, {'Content-Type': type, 'Content-Length': buf.length}); res.end(buf); return; }
+    const a = +r[1], b = Math.min(+r[2], buf.length - 1), part = buf.subarray(a, b + 1);
+    const body = mode === 'gzip' ? zlib.gzipSync(part) : part;
+    res.writeHead(206, {'Content-Type': type, 'Content-Range': `bytes ${a}-${b}/${buf.length}`, 'Content-Length': body.length, ...(mode === 'gzip' ? {'Content-Encoding': 'gzip'} : {})});
+    res.end(body);
+  });
+  return new Promise(ok => srv.listen(0, '127.0.0.1', () => ok(srv)));
+}
+let chromium = null;
+try { ({chromium} = await import('playwright')); } catch { /* not installed */ }
+test('the browser check reads every archive through byte ranges', {skip: !chromium && 'Playwright is not installed'}, async t => {
+  const {check} = await import('../build/check.mjs');
+  let browser;
+  try { browser = await chromium.launch(); } catch (e) { t.skip(`no Chromium: ${e.message.split('\n')[0]}`); return; }
+  try {
+    for (const mode of ['ok', 'no ranges', 'gzip']) {
+      const srv = await serve(dir('one'), mode), res = await check({site: `http://127.0.0.1:${srv.address().port}/reel-estate-tiles/`, browser, log: quiet});
+      srv.close();
+      if (mode === 'ok') {
+        assert.deepEqual(res.failures, []);
+        assert.deepEqual(res.warnings, []);
+        assert.equal(res.built, m1.built);
+        assert.match(res.archives.streams.spot[0], /^nearest flowlines \d+ m \(Cache la Poudre River\)$/);
+        assert.ok(res.archives.land.spot.includes('inside sma (USFS)'));
+        assert.ok(res.archives.wildlife.spot.includes('inside wildlife (33)'));
+        assert.ok(res.archives.cpw.spot.includes('inside cutthroat (unnamed)'));
+        assert.deepEqual(res.acceptEncoding, ['identity']);
+      } else {
+        assert.equal(res.failures.length, 6, mode);
+        // Chromium refuses a compressed range outright; either way the check fails it
+        assert.match(res.failures[0], mode === 'gzip' ? /came back gzip-encoded|the browser could not read it/ : /HTTP 200, not 206/);
+      }
+    }
+  } finally { await browser.close(); }
+});

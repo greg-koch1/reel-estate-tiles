@@ -1,0 +1,300 @@
+// Builds Reel Estate's static map tiles: PMTiles archives of Colorado's streams, stream temperatures, trails and forest roads, BLM land
+// status, CPW waters and properties, and CPW wildlife, from the agencies' map services, for https://greg-koch1.github.io/Reel-Estate/.
+//
+//   node build/tiles.mjs [--out _site] [--site <published tiles site>] [--only streams,land,...]
+//
+// Each layer is downloaded by object id in batches (big layers are listed one grid cell at a time, since one listing of a million streams
+// times out) and written as line-delimited GeoJSON; tippecanoe then makes each archive, named with the build time so a browser never
+// mixes two builds. If a layer fails, comes back empty or shrinks by more than half since last time, the archive published last time is
+// copied from the site and kept. --only rebuilds just the named archives and copies the rest. Writes tiles.json (what the app reads)
+// and index.html (for people).
+import {createWriteStream, mkdirSync, mkdtempSync, openSync, writeSync, closeSync, writeFileSync, appendFileSync, statSync, rmSync, realpathSync} from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import {fileURLToPath} from 'node:url';
+import {execFile} from 'node:child_process';
+import {promisify} from 'node:util';
+import {Readable} from 'node:stream';
+import {pipeline} from 'node:stream/promises';
+import {fileHeader} from './pmtiles-read.mjs';
+
+export const SITE = 'https://greg-koch1.github.io/reel-estate-tiles/';
+export const V = 1;
+// Colorado's box, the same as the app's CO_BBOX
+export const BBOX = [-109.1, 36.95, -102.0, 41.05];
+const UA = 'ReelEstate-tiles-build (+https://github.com/greg-koch1/reel-estate-tiles)';
+const FS = 'https://apps.fs.usda.gov/arcx/rest/services/EDW';
+const AGOL = 'https://services5.arcgis.com/ttNGmDvKQA7oeDQ3/ArcGIS/rest/services';
+const FA = 'https://ndismaps.nrel.colostate.edu/arcgis/rest/services/FishingAtlas2025';
+const MVUM = 'name,id,symbol,mvum_symbol_name,seasonal,passengervehicle,passengervehicle_datesopen,highclearancevehicle,highclearancevehicle_datesopen,' +
+  'atv,atv_datesopen,motorcycle,motorcycle_datesopen,operationalmaintlevel,surfacetype';
+// the app's 33 CPW wildlife layers; elk highway crossings (34) and migration corridors (40) also hold mule deer features the app leaves out
+export const WILD = [80, 81, 82, 83, 84, 85, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 19, 20, 21, 22, 93, 94, 95, 199, 200, 201, 202, 203, 147, 148, 160];
+const NO_DEER = "ACTIVITYCO IS NULL OR ACTIVITYCO NOT LIKE 'MD%'";
+const CPW_NOTE = 'These maps are a product and property of Colorado Parks and Wildlife. Interpret them with care; they do not replace field studies.';
+// tippecanoe settings measured in the scoping runs: lines drop the densest features where a tile is too full, areas merge them and
+// keep shared borders; both add zooms rather than drop anything at the deepest zoom
+const LINES = ['--drop-densest-as-needed', '--extend-zooms-if-still-dropping'];
+const AREAS = ['--coalesce-densest-as-needed', '--detect-shared-borders', '--extend-zooms-if-still-dropping'];
+
+// Each archive: zooms, tippecanoe settings and layers. A layer: url (or parts, each with a url, where and extra properties), the fields
+// the app reads (in their original case), simplification in degrees (off; 0.00001 is about 1 m), where, a grid in degrees for listing
+// ids cell by cell, a per-feature minimum zoom (number, or function of the properties), batch size and request time limit (ms).
+export const ARCHIVES = {
+  streams: {z: [9, 14], opts: LINES, title: 'Streams', attribution: 'USGS NHDPlus High Resolution',
+    about: 'Every NHDPlus HR flowline: name, type, slope, modeled flow and stream order. Small unnamed streams (order 1–2) start at zoom 13.', layers: [
+      {id: 'flowlines', url: 'https://hydro.nationalmap.gov/arcgis/rest/services/NHDPlus_HR/MapServer/3', fields: 'gnis_name,fcode,slope,qama,streamorde', off: 0.00001,
+        grid: 0.5, minzoom: p => (p.gnis_name || Number(p.streamorde) >= 3 ? null : 13)}]},
+  temps: {z: [8, 13], opts: LINES, title: 'Stream temperatures', attribution: 'USDA Forest Service NorWeST',
+    about: 'NorWeST modeled August stream temperatures (1993–2011 scenario).', layers: [
+      {id: 'temps', url: `${FS}/EDW_NorWeST_StreamTemperatures_01/MapServer/2`, where: 's1_93_11 > -50', fields: 's1_93_11,gnis_name', off: 0.00002}]},
+  trails: {z: [9, 14], opts: LINES, title: 'Trails and forest roads', attribution: 'USDA Forest Service, National Park Service, USGS',
+    about: 'National Forest trails, National Park trails, USGS National Digital Trails and Motor Vehicle Use Map roads.', layers: [
+      {id: 'usfs', url: `${FS}/EDW_TrailNFSPublish_01/MapServer/0`, fields: 'trail_name,trail_no,trail_class,allowed_terra_use,gis_miles', off: 0.00001},
+      {id: 'nps', url: 'https://mapservices.nps.gov/arcgis/rest/services/NationalDatasets/NPS_Public_Trails/MapServer/0', fields: 'TRLNAME,TRLCLASS,TRLUSE,UNITNAME,SEASONAL,SEASDESC', off: 0.00001},
+      {id: 'tnm', url: 'https://carto.nationalmap.gov/arcgis/rest/services/transportation/MapServer/37', off: 0.00001,
+        fields: 'name,trailnumber,hikerpedestrian,packsaddle,bicycle,motorcycle,ohvover50inches,lengthmiles,primarytrailmaintainer'},
+      {id: 'mvum', url: `${FS}/EDW_MVUM_01/MapServer/1`, fields: MVUM, off: 0.00001}]},
+  land: {z: [5, 13], opts: AREAS, title: 'BLM land status', attribution: 'Bureau of Land Management (boundaries simplified to about 2 m)',
+    about: 'Surface management agency and unit (federal and state land; private land is left out). Neither legal documents nor land surveys.', layers: [
+      // 39 statewide multipolygons, so one per request with a long time limit
+      {id: 'sma', url: 'https://gis.blm.gov/arcgis/rest/services/lands/BLM_Natl_SMA_Cached_without_PriUnk/MapServer/1', fields: 'ADMIN_AGENCY_CODE,ADMIN_UNIT_NAME',
+        off: 0.00002, batch: 1, ms: 600000}]},
+  cpw: {z: [6, 14], opts: AREAS, title: 'CPW waters and properties', attribution: 'Colorado Parks and Wildlife', note: CPW_NOTE,
+    about: 'Cutthroat and native species habitat, special fishing regulations (stretches, lakes, properties and end points) and CPW public access properties.', layers: [
+      {id: 'cutthroat', url: `${AGOL}/CPWHPHAquaticData/FeatureServer/0`, fields: 'OBJECTID', off: 0.00002, minzoom: 7},
+      {id: 'native', url: `${AGOL}/CPWHPHAquaticData/FeatureServer/2`, fields: 'OBJECTID', off: 0.00002, minzoom: 7},
+      {id: 'cpw_land', url: `${FA}/LandAccess2025/MapServer/0`, fields: 'PropName,PropType,CPW_URL', off: 0.000005},
+      {id: 'regs_streams', url: `${FA}/FishingInfo2025/MapServer/11`, fields: '*', off: 0.00001, minzoom: 7},
+      {id: 'regs_lakes', url: `${FA}/FishingInfo2025/MapServer/12`, fields: '*', off: 0.00001, minzoom: 7},
+      {id: 'regs_properties', url: `${FA}/FishingInfo2025/MapServer/13`, fields: '*', off: 0.00001, minzoom: 7},
+      {id: 'regs_ends', url: `${FA}/FishingInfo2025/MapServer/19`, fields: '*', minzoom: 7}]},
+  wildlife: {z: [5, 12], opts: AREAS, title: 'CPW wildlife', attribution: 'Colorado Parks and Wildlife', note: CPW_NOTE,
+    about: "The app's 33 CPW species layers in one tile layer; lid is the CPW layer id.", layers: [
+      {id: 'wildlife', fields: 'FID', off: 0.00005,
+        parts: WILD.map(lid => ({url: `${AGOL}/CPWSpeciesData/FeatureServer/${lid}`, where: lid === 34 || lid === 40 ? NO_DEER : undefined, props: {lid}}))}]}
+};
+// fields ArcGIS adds that the tiles don't need
+const noise = k => /^(objectid|fid|globalid)$/i.test(k) || /^shape/i.test(k) || /^st_(length|area)\(/i.test(k);
+
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const envelope = ([w, s, e, n]) => `geometry=${encodeURIComponent(`${w},${s},${e},${n}`)}&geometryType=esriGeometryEnvelope&inSR=4326&spatialRel=esriSpatialRelIntersects`;
+// file names carry the build's UTC date and time, so even two builds on one day never share a name (a browser could mix their ranges)
+const stampOf = iso => `${iso.slice(0, 10).replace(/-/g, '')}-${iso.slice(11, 16).replace(':', '')}`;
+// fn over items, n at a time; after a failure the others finish what they hold and stop, then the failure is thrown
+async function each(items, n, fn) {
+  let i = 0, err = null;
+  await Promise.all(Array.from({length: n}, async () => {
+    while (!err && i < items.length) {
+      const it = items[i++];
+      try { await fn(it); } catch (e) { err = err || e; }
+    }
+  }));
+  if (err) throw err;
+}
+
+export async function run(opt) {
+  const {out, site = SITE, fetchFn = fetch, log = console.log, tippecanoe = process.env.TIPPECANOE || 'tippecanoe', retryMs = 2000, perHost = 4} = opt;
+  const built = new Date(opt.now || Date.now()).toISOString(), stamp = stampOf(built);
+  const only = opt.only ? new Set(opt.only) : null;
+  for (const n of only || []) if (!ARCHIVES[n]) throw new Error(`no archive named ${n}; the archives are ${Object.keys(ARCHIVES).join(', ')}`);
+  mkdirSync(out, {recursive: true});
+  const work = mkdtempSync(path.join(opt.work || os.tmpdir(), 'reel-tiles-'));
+
+  // at most a few requests at a time to each host
+  const hosts = new Map();
+  async function slot(host, fn) {
+    const h = hosts.get(host) || hosts.set(host, {n: 0, q: []}).get(host);
+    if (h.n >= perHost) await new Promise(r => h.q.push(r)); else h.n++;
+    try { return await fn(); } finally { const next = h.q.shift(); if (next) next(); else h.n--; }
+  }
+  // a request read whole within its time limit, tried three times (not after a 404)
+  async function get(url, how, {ms = 120000, method = 'GET', body, tries = 3} = {}) {
+    for (let a = 1; ; a++) {
+      try {
+        return await slot(new URL(url).host, async () => {
+          const c = new AbortController(), t = setTimeout(() => c.abort(new Error(`no answer in ${ms / 1000} s`)), ms);
+          try {
+            const r = await fetchFn(url, {method, body, signal: c.signal, headers: {'User-Agent': UA, ...(body ? {'Content-Type': 'application/x-www-form-urlencoded'} : {})}});
+            if (!r.ok) throw Object.assign(new Error(`HTTP ${r.status}`), {status: r.status});
+            return await how(r);
+          } finally { clearTimeout(t); }
+        });
+      } catch (e) {
+        if (a >= tries || e.status === 404) throw e;
+        await sleep(retryMs * a);
+      }
+    }
+  }
+  async function arc(url, o) {
+    const j = await get(url, r => r.json(), o);
+    if (j && j.error) throw new Error(`ArcGIS error ${j.error.code}: ${j.error.message}`);
+    return j;
+  }
+
+  // ---------- one layer to line-delimited GeoJSON ----------
+  async function download(L, fd) {
+    let count = 0, listed = 0, edited = 0;
+    const keys = new Set();
+    for (const P of L.parts || [L]) {
+      const where = encodeURIComponent(P.where || L.where || '1=1');
+      for (const k in P.props || {}) keys.add(k);
+      const meta = await arc(`${P.url}?f=json`);
+      const e = meta.editingInfo || {};
+      edited = Math.max(edited, Number(e.dataLastEditDate || e.lastEditDate) || 0);
+      // the object ids over Colorado, one grid cell at a time for the big layers
+      const cells = [];
+      if (L.grid) for (let x = BBOX[0]; x < BBOX[2] - 1e-9; x += L.grid) for (let y = BBOX[1]; y < BBOX[3] - 1e-9; y += L.grid) cells.push([x, y, Math.min(x + L.grid, BBOX[2]), Math.min(y + L.grid, BBOX[3])].map(v => +v.toFixed(6)));
+      else cells.push(BBOX);
+      const seen = new Set();
+      await each(cells, 3, async cell => {
+        const j = await arc(`${P.url}/query?where=${where}&${envelope(cell)}&returnIdsOnly=true&f=json`, {ms: 300000});
+        for (const id of j.objectIds || []) seen.add(id);
+      });
+      const ids = [...seen].sort((a, b) => a - b), size = L.batch || Math.max(1, Math.min(meta.maxRecordCount || 1000, 500));
+      listed += ids.length;
+      const batches = [];
+      for (let i = 0; i < ids.length; i += size) batches.push(ids.slice(i, i + size));
+      await each(batches, 3, async b => {
+        const body = `objectIds=${b.join(',')}&outFields=${encodeURIComponent(L.fields || '*')}&returnGeometry=true&outSR=4326` +
+          `${L.off ? `&maxAllowableOffset=${L.off}` : ''}&geometryPrecision=6&f=geojson`;
+        const j = await arc(`${P.url}/query`, {method: 'POST', body, ms: L.ms || 180000});
+        if (!Array.isArray(j.features)) throw new Error('a batch came back without features');
+        let s = '';
+        for (const f of j.features) {
+          if (!f.geometry) continue;
+          const p = {};
+          for (const [k, v] of Object.entries(f.properties || {})) if (!noise(k) && v !== null && v !== '') { p[k] = v; keys.add(k); }
+          Object.assign(p, P.props || {});
+          const feat = {type: 'Feature', properties: p, geometry: f.geometry};
+          const mz = typeof L.minzoom === 'function' ? L.minzoom(p) : L.minzoom;
+          if (mz != null) feat.tippecanoe = {minzoom: mz};
+          s += JSON.stringify(feat) + '\n';
+          count++;
+        }
+        writeSync(fd, s);
+      });
+    }
+    if (!count) throw new Error('no features came back');
+    if (count < listed * 0.9) throw new Error(`only ${count} of ${listed} features came back`);
+    const source = L.parts ? L.parts[0].url.replace(/\/\d+$/, '') : L.url;
+    return {count, fields: [...keys].sort().slice(0, 60), source, ...(L.parts ? {parts: L.parts.length} : {}), ...(edited ? {edited: new Date(edited).toISOString()} : {})};
+  }
+
+  // ---------- what the site has published now ----------
+  let prev = null;
+  try {
+    const j = await get(new URL('tiles.json', site).href, r => r.json(), {tries: 2, ms: 30000});
+    if (j && j.v === V && j.archives) prev = j;
+  } catch (e) { log(`no published tiles.json (${e.message}); building from scratch`); }
+  // copy the published archive into this build, keeping its manifest entry
+  async function keep(name, why) {
+    const p = prev && prev.archives[name];
+    if (!p) return {state: 'missing', why};
+    try {
+      await get(new URL(p.file, site).href, async r => pipeline(Readable.fromWeb(r.body), createWriteStream(path.join(out, p.file))), {ms: 20 * 60e3});
+      if (statSync(path.join(out, p.file)).size !== p.bytes) throw new Error('the copy came back the wrong size');
+      return {...p, state: 'kept', why};
+    } catch (e) {
+      rmSync(path.join(out, p.file), {force: true});
+      return {state: 'missing', why: `${why}; the published copy did not download (${e.message})`};
+    }
+  }
+
+  // ---------- each archive ----------
+  const archives = {}, t0 = Date.now();
+  await Promise.all(Object.entries(ARCHIVES).map(async ([name, A]) => {
+    if (only && !only.has(name)) {
+      archives[name] = await keep(name, 'not rebuilt this run');
+      if (archives[name].state === 'kept') archives[name].state = 'current';
+      return;
+    }
+    const started = Date.now(), layers = {}, files = [], before = prev && prev.archives[name] && prev.archives[name].layers;
+    try {
+      for (const L of A.layers) {
+        const file = path.join(work, `${name}-${L.id}.ndjson`), fd = openSync(file, 'w');
+        // errors name the layer when the archive has several
+        const which = A.layers.length > 1 ? `${L.id}: ` : '';
+        try { layers[L.id] = await download(L, fd); } catch (e) { throw new Error(`${which}${e.message}`); } finally { closeSync(fd); }
+        const was = before && before[L.id] && before[L.id].count;
+        if (was && layers[L.id].count < was / 2) throw new Error(`${which}${layers[L.id].count} features, down from ${was} last time`);
+        files.push([L.id, file]);
+        log(`${name}/${L.id}: ${layers[L.id].count} features`);
+      }
+      const file = `${name}-${stamp}.pmtiles`, dest = path.join(out, file);
+      const args = ['-o', dest, '--force', '-q', '-Z', String(A.z[0]), '-z', String(A.z[1]), ...A.opts, '-n', `Reel Estate: ${A.title}`, '-A', A.attribution];
+      for (const [id, f] of files) args.push('-L', `${id}:${f}`);
+      try { await promisify(execFile)(tippecanoe, args, {timeout: 40 * 60e3, maxBuffer: 1 << 26}); }
+      catch (e) { rmSync(dest, {force: true}); throw new Error(`tippecanoe: ${String(e.stderr || e.message).trim().slice(0, 400)}`); }
+      const h = await fileHeader(dest);
+      archives[name] = {file, bytes: statSync(dest).size, minzoom: h.minZoom, maxzoom: h.maxZoom, bounds: h.bounds, title: A.title, about: A.about,
+        attribution: A.attribution, ...(A.note ? {note: A.note} : {}), built, layers, state: 'built', seconds: Math.round((Date.now() - started) / 1000)};
+      log(`${name}: ${file}, ${(archives[name].bytes / 1e6).toFixed(1)} MB, zooms ${h.minZoom}–${h.maxZoom}`);
+    } catch (e) {
+      archives[name] = await keep(name, e.message);
+      log(`${name}: ${archives[name].state} (${e.message})`);
+    } finally { for (const [, f] of files) rmSync(f, {force: true}); }
+  }));
+  rmSync(work, {recursive: true, force: true});
+
+  // ---------- tiles.json, for the app: only archives that exist ----------
+  const strip = ({state, why, seconds, ...a}) => a;
+  const manifest = {v: V, built, archives: {}, status: {}};
+  for (const n of Object.keys(ARCHIVES)) {
+    const a = archives[n];
+    if (a.file) manifest.archives[n] = strip(a);
+    manifest.status[n] = {state: a.state, ...(a.why ? {why: a.why} : {}), ...(a.seconds != null ? {seconds: a.seconds} : {})};
+  }
+  writeFileSync(path.join(out, 'tiles.json'), JSON.stringify(manifest, null, 1) + '\n');
+  writeFileSync(path.join(out, 'index.html'), page(manifest));
+  writeFileSync(path.join(out, '.nojekyll'), '');
+
+  const rows = Object.keys(ARCHIVES).map(n => {
+    const a = archives[n];
+    return [n, a.state, a.bytes ? (a.bytes / 1e6).toFixed(1) : '', a.layers ? Object.values(a.layers).reduce((s, l) => s + l.count, 0) : '',
+      a.built ? a.built.slice(0, 10) : '', a.state === 'built' ? `${a.seconds} s` : a.why || ''];
+  });
+  for (const r of rows) log(`${r[0].padEnd(9)} ${r[1].padEnd(8)} ${String(r[2]).padStart(6)} MB ${String(r[3]).padStart(9)} features  ${r[4]}  ${r[5]}`);
+  log(`done in ${Math.round((Date.now() - t0) / 1000)} s`);
+  if (process.env.GITHUB_STEP_SUMMARY && !opt.quiet) appendFileSync(process.env.GITHUB_STEP_SUMMARY, `### Tiles built ${built}\n\n| Archive | State | MB | Features | Data from | Note |\n|---|---|---|---|---|---|\n` +
+    rows.map(r => `| ${r.join(' | ')} |`).join('\n') + '\n');
+  if (process.env.GITHUB_ACTIONS === 'true' && !opt.quiet) {
+    const esc = s => String(s).replace(/%/g, '%25').replace(/\r/g, '%0D').replace(/\n/g, '%0A');
+    log(`::notice title=Tiles::${esc(rows.map(r => `${r[0]} ${r[1]}${r[2] ? ` (${r[2]} MB)` : ''}`).join(', '))}`);
+    for (const r of rows) if (r[1] === 'kept' || r[1] === 'missing') log(`::warning title=${r[0]} ${r[1]}::${esc(r[5] || 'see the log')}`);
+  }
+  return manifest;
+}
+
+// the page at the site's address: what each archive holds, where it comes from, and the terms
+function page(m) {
+  const esc = s => String(s).replace(/[&<>"]/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;'})[c]);
+  const rows = Object.values(m.archives).map(a => `<tr><td><a href="${esc(a.file)}">${esc(a.file)}</a></td><td><b>${esc(a.title)}</b><br>${esc(a.about)}</td>` +
+    `<td>${(a.bytes / 1e6).toFixed(1)} MB</td><td>${a.minzoom}–${a.maxzoom}</td><td>${Object.entries(a.layers).map(([l, v]) => `${esc(l)}&nbsp;(${v.count.toLocaleString('en-US')})`).join(', ')}</td>` +
+    `<td>${esc(a.attribution)}</td><td>${esc(a.built.slice(0, 10))}</td></tr>`).join('\n');
+  const gone = Object.entries(m.status).filter(([, s]) => s.state === 'missing').map(([n, s]) => `<li>${esc(n)}: ${esc(s.why || 'not built')}</li>`).join('');
+  return `<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Reel Estate map tiles</title>
+<style>body{font:15px/1.5 system-ui,sans-serif;margin:2rem auto;max-width:76rem;padding:0 1rem;color:#1f2933}table{border-collapse:collapse;width:100%}
+td,th{border-bottom:1px solid #d9e2ec;padding:.45rem .6rem;text-align:left;vertical-align:top}th{background:#f0f4f8}code{background:#f0f4f8;padding:0 .25rem}</style></head>
+<body><h1>Reel Estate map tiles</h1>
+<p>PMTiles archives of Colorado's static map layers for <a href="https://greg-koch1.github.io/Reel-Estate/">Reel Estate</a>, rebuilt every Monday from the agencies' public map services.
+Built ${esc(m.built)}. The app reads <a href="tiles.json"><code>tiles.json</code></a>; archive names carry their build date.</p>
+<table><thead><tr><th>File</th><th>Contents</th><th>Size</th><th>Zooms</th><th>Layers (features)</th><th>Source</th><th>Data from</th></tr></thead><tbody>
+${rows}
+</tbody></table>${gone ? `<p>Not available this week:</p><ul>${gone}</ul>` : ''}
+<h2>Sources and terms</h2>
+<ul><li>Streams: USGS NHDPlus High Resolution, public domain. Stream temperatures: USDA Forest Service NorWeST.</li>
+<li>Trails and roads: USDA Forest Service trails and Motor Vehicle Use Map, National Park Service trails, USGS National Digital Trails.</li>
+<li>Land status: Bureau of Land Management Surface Management Agency data, public domain. Boundaries here are simplified to about 2 m. BLM: these data are neither legal documents nor land surveys.</li>
+<li>Habitat, special regulations, public access properties and wildlife: Colorado Parks and Wildlife. ${esc(CPW_NOTE)}</li></ul>
+<p>Built by <a href="https://github.com/greg-koch1/reel-estate-tiles">github.com/greg-koch1/reel-estate-tiles</a>.</p>
+</body></html>
+`;
+}
+
+if (process.argv[1] && fileURLToPath(import.meta.url) === realpathSync(path.resolve(process.argv[1]))) {
+  const arg = k => { const i = process.argv.indexOf(k); return i > 0 ? process.argv[i + 1] : undefined; };
+  const m = await run({out: arg('--out') || '_site', site: arg('--site') || SITE, only: arg('--only') ? arg('--only').split(',').map(s => s.trim()).filter(Boolean) : null});
+  if (!Object.keys(m.archives).length) process.exitCode = 1;
+}

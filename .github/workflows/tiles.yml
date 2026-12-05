@@ -1,0 +1,119 @@
+# Builds Reel Estate's map tiles every Monday morning, publishes them on this repository's Pages site, then reads them back in Chrome.
+# Run it by hand from the Actions tab (optionally rebuilding only some archives; the rest are copied from the site as they are).
+# A push to main that changes the build or its tests runs it too.
+name: Build map tiles
+
+on:
+  schedule:
+    # Mondays 11:17 UTC: 4:17 am in Denver (5:17 am in summer), off the top of the hour when GitHub's scheduler is busiest
+    - cron: '17 11 * * 1'
+  workflow_dispatch:
+    inputs:
+      only:
+        description: 'Rebuild only these archives, comma-separated (streams, temps, trails, land, cpw, wildlife). Empty rebuilds all.'
+        required: false
+        default: ''
+  push:
+    branches: [main]
+    paths: ['build/**', 'test/**', '.github/workflows/tiles.yml']
+
+permissions:
+  contents: read
+
+# one build at a time; a second one waits rather than cancelling the first
+concurrency:
+  group: tiles
+  cancel-in-progress: false
+
+env:
+  TIPPECANOE_VERSION: '2.79.0'
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    outputs:
+      built: ${{ steps.build.outputs.built }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - name: Restore tippecanoe
+        id: tc
+        uses: actions/cache@v6
+        with:
+          path: ~/tippecanoe
+          key: tippecanoe-${{ env.TIPPECANOE_VERSION }}-${{ runner.os }}-${{ runner.arch }}
+      - name: Build tippecanoe
+        if: steps.tc.outputs.cache-hit != 'true'
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq build-essential libsqlite3-dev zlib1g-dev
+          git clone -q --depth 1 --branch "$TIPPECANOE_VERSION" https://github.com/felt/tippecanoe /tmp/tippecanoe
+          make -C /tmp/tippecanoe -j"$(nproc)" tippecanoe tippecanoe-decode > /dev/null
+          mkdir -p ~/tippecanoe && cp /tmp/tippecanoe/tippecanoe /tmp/tippecanoe/tippecanoe-decode ~/tippecanoe/
+      - name: Test the build offline
+        run: |
+          if ldd "$HOME/tippecanoe/tippecanoe" | grep -q 'not found'; then sudo apt-get update -qq && sudo apt-get install -y -qq libsqlite3-0 zlib1g; fi
+          "$HOME/tippecanoe/tippecanoe" --version
+          echo "$HOME/tippecanoe" >> "$GITHUB_PATH"
+          TIPPECANOE="$HOME/tippecanoe/tippecanoe" node --test test/tiles.test.mjs
+      - name: Build the archives
+        id: build
+        env:
+          ONLY: ${{ inputs.only }}
+        run: |
+          node build/tiles.mjs --out _site ${ONLY:+--only "$ONLY"}
+          echo "built=$(node -p "require('./_site/tiles.json').built")" >> "$GITHUB_OUTPUT"
+          ls -l _site
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: _site
+          retention-days: 3
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - id: deploy
+        uses: actions/deploy-pages@v5
+
+  check:
+    needs: [build, deploy]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - name: Read the published archives back in Chrome
+        env:
+          BUILT: ${{ needs.build.outputs.built }}
+        run: |
+          npm install --no-save --no-audit --no-fund playwright@1.63.0
+          command -v google-chrome > /dev/null || npx playwright install --with-deps chromium
+          node build/check.mjs https://greg-koch1.github.io/reel-estate-tiles/ --built "$BUILT"
+      # GitHub pauses scheduled workflows in a public repository after 60 days without activity; an empty commit now and then keeps
+      # the weekly build running (a push made with this token doesn't start another run)
+      - name: Keep the schedule alive
+        if: ${{ !cancelled() }}
+        run: |
+          age=$(( $(date +%s) - $(git log -1 --format=%ct) ))
+          if [ "$age" -gt $(( 45 * 86400 )) ]; then
+            git config user.name 'github-actions[bot]'
+            git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+            git commit --allow-empty -q -m 'Keep the weekly tiles build scheduled (GitHub pauses schedules after 60 days without activity)'
+            git push -q origin HEAD:main || echo 'main has moved on; that counts as activity too'
+          else
+            echo "last commit $(( age / 86400 )) days ago; nothing to do"
+          fi
