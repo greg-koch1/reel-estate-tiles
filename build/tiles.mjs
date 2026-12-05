@@ -75,7 +75,7 @@ export const ARCHIVES = {
         parts: WILD.map(lid => ({url: `${AGOL}/CPWSpeciesData/FeatureServer/${lid}`, where: lid === 34 || lid === 40 ? NO_DEER : undefined, props: {lid}}))}]}
 };
 // fields ArcGIS adds that the tiles don't need
-const noise = k => /^(objectid|fid|globalid)$/i.test(k) || /^shape/i.test(k) || /^st_(length|area)\(/i.test(k);
+const noise = k => /^(objectid|fid|orig_fid|globalid)$/i.test(k) || /^shape/i.test(k) || /^st_(length|area)\(/i.test(k);
 
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const envelope = ([w, s, e, n]) => `geometry=${encodeURIComponent(`${w},${s},${e},${n}`)}&geometryType=esriGeometryEnvelope&inSR=4326&spatialRel=esriSpatialRelIntersects`;
@@ -279,7 +279,7 @@ function page(m) {
 td,th{border-bottom:1px solid #d9e2ec;padding:.45rem .6rem;text-align:left;vertical-align:top}th{background:#f0f4f8}code{background:#f0f4f8;padding:0 .25rem}</style></head>
 <body><h1>Reel Estate map tiles</h1>
 <p>PMTiles archives of Colorado's static map layers for <a href="https://greg-koch1.github.io/Reel-Estate/">Reel Estate</a>, rebuilt every Monday from the agencies' public map services.
-Built ${esc(m.built)}. The app reads <a href="tiles.json"><code>tiles.json</code></a>; archive names carry their build date.</p>
+Built ${esc(m.built)}. The app reads <a href="tiles.json"><code>tiles.json</code></a>; archive names carry their build date and time (UTC).</p>
 <table><thead><tr><th>File</th><th>Contents</th><th>Size</th><th>Zooms</th><th>Layers (features)</th><th>Source</th><th>Data from</th></tr></thead><tbody>
 ${rows}
 </tbody></table>${gone ? `<p>Not available this week:</p><ul>${gone}</ul>` : ''}

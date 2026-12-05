@@ -41,7 +41,7 @@ so last week's archive was copied over, and its entry keeps its own `built` date
 
 1. **build:** builds tippecanoe 2.79.0 (cached), runs the offline tests, then `node build/tiles.mjs --out _site`. Each layer is
    downloaded by object id in batches through the agencies' ArcGIS REST services (the million streams are listed one 0.5° cell at a
-   time) and handed to tippecanoe. About 15 minutes.
+   time) and handed to tippecanoe. About 20 minutes, most of it listing and downloading the streams.
 2. **deploy:** publishes `_site` to Pages.
 3. **check:** `build/check.mjs` opens the site in Chrome and reads every archive back with the browser's own `fetch` and byte ranges:
    header, metadata, root directory, the last bytes of the file, and the tile at Big South trailhead on the Cache la Poudre. It fails

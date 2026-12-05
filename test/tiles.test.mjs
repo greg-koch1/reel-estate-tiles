@@ -140,6 +140,7 @@ test('cpw: habitat and regulations from zoom 7, ArcGIS fields cleaned out', asyn
   assert.deepEqual(z14.cutthroat.features[0].properties, {});
   assert.deepEqual(Object.keys(z14.regs_streams.features[0].properties).sort(), ['REGULATION', 'WATERNAME']);
   assert.equal(z14.regs_ends.features[0].type, 1);
+  assert.deepEqual(m1.archives.cpw.layers.regs_ends.fields, ['ANGLE', 'LOC_ID']);
   assert.ok((await tileAtSpot(ar, 7)).regs_streams);
 });
 

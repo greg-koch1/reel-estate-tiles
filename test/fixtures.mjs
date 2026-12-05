@@ -47,7 +47,7 @@ export function layers() {
     regs_streams: [line([[-105.83, 40.61], [-105.8044, 40.6286]], {OBJECTID: 1, WATERNAME: 'Cache la Poudre River', REGULATION: 'Artificial flies and lures only', ...shape})],
     regs_lakes: [box([-105.9, 40.55], 0.01, {OBJECTID: 2, WATERNAME: 'Chambers Lake', REGULATION: 'Bag limit 2', Shape_Area: 0.0001, ...shape})],
     regs_properties: [box([-105.183, 40.633], 0.005, {OBJECTID: 3, PROP_NAME: 'Watson Lake', REGULATION: 'No boats'})],
-    regs_ends: [point([-105.83, 40.61], {OBJECTID: 4, WATERNAME: 'Cache la Poudre River'}), point([-105.8044, 40.6286], {OBJECTID: 5, WATERNAME: 'Cache la Poudre River'})]
+    regs_ends: [point([-105.83, 40.61], {OBJECTID: 4, ORIG_FID: 40, LOC_ID: 'P12', ANGLE: 35}), point([-105.8044, 40.6286], {OBJECTID: 5, ORIG_FID: 41, LOC_ID: 'P12', ANGLE: 210})]
   };
   WILD.forEach((lid, k) => {
     const at = lid === 33 ? SPOT : [-108.5 + (k % 11) * 0.5, 37.5 + Math.floor(k / 11)];

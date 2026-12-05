@@ -22,7 +22,7 @@ export const AT = {
   cpw: {z: 13, near: ['regs_streams', 'regs_ends'], cover: ['cutthroat', 'native', 'cpw_land', 'regs_lakes', 'regs_properties']},
   wildlife: {z: 12, cover: ['wildlife']}
 };
-const NAMES = ['gnis_name', 'trail_name', 'TRLNAME', 'name', 'PropName', 'ADMIN_AGENCY_CODE', 'WATERNAME', 's1_93_11', 'lid'];
+const NAMES = ['gnis_name', 'trail_name', 'TRLNAME', 'name', 'PropName', 'ADMIN_AGENCY_CODE', 'LOC_ID', 's1_93_11', 'lid'];
 
 export async function check({site = SITE, built, browser, log = console.log, waitMs = 5 * 60e3}) {
   const page = await browser.newPage(), sent = [];
