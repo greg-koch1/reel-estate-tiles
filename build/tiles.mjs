@@ -237,7 +237,7 @@ export async function run(opt) {
   const archives = {}, t0 = Date.now();
   await Promise.all(Object.entries(ARCHIVES).map(async ([name, A]) => {
     // an archive rebuilt less often than weekly is copied until it is due (asking for it with --only rebuilds it anyway)
-    const was = prev && prev.archives[name], next = was && A.everyDays ? Date.parse(was.built) + A.everyDays * 864e5 : 0;
+    const pub = prev && prev.archives[name], next = pub && A.everyDays ? Date.parse(pub.built) + A.everyDays * 864e5 : 0;
     const why = only && !only.has(name) ? 'not rebuilt this run'
       : !only && next && Date.parse(built) < next - 432e5 ? `rebuilt every ${A.everyDays} days; next after ${new Date(next).toISOString().slice(0, 10)}` : null;
     if (why) {
@@ -245,7 +245,7 @@ export async function run(opt) {
       if (archives[name].state === 'kept') archives[name].state = 'current';
       return;
     }
-    const started = Date.now(), layers = {}, files = [], before = prev && prev.archives[name] && prev.archives[name].layers;
+    const started = Date.now(), layers = {}, files = [], before = pub && pub.layers;
     try {
       for (const L of A.layers) {
         const file = path.join(work, `${name}-${L.id}.ndjson`), fd = openSync(file, 'w');
