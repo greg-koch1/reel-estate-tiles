@@ -24,12 +24,15 @@ Field names keep their original case. File names carry the build's UTC date and 
 `tiles.json`:
 
 ```json
-{"v": 1, "built": "2026-12-07T11:17:00.000Z",
- "archives": {"streams": {"file": "streams-20261207-1117.pmtiles", "bytes": 218170000, "minzoom": 9, "maxzoom": 14, "bounds": [-109.1, 36.95, -102, 41.05],
-   "title": "Streams", "about": "…", "attribution": "USGS NHDPlus High Resolution", "built": "2026-12-07T11:17:00.000Z",
+{"v": 1, "built": "2026-12-05T17:25:41.804Z",
+ "archives": {"streams": {"file": "streams-20261205-1725.pmtiles", "bytes": 218340764, "minzoom": 9, "maxzoom": 14, "bounds": [-109.1, 36.95, -102, 41.05],
+   "title": "Streams", "about": "…", "attribution": "USGS NHDPlus High Resolution", "built": "2026-12-05T17:25:41.804Z",
    "layers": {"flowlines": {"count": 1014686, "fields": ["fcode", "gnis_name", "qama", "slope", "streamorde"], "source": "https://hydro.nationalmap.gov/…/MapServer/3"}}}, …},
- "status": {"streams": {"state": "built", "seconds": 412}, "temps": {"state": "kept", "why": "temps: HTTP 500"}, …}}
+ "status": {"streams": {"state": "built", "seconds": 1133}, "temps": {"state": "kept", "why": "HTTP 500"}, …}}
 ```
+
+(`bounds` here is illustrative; each archive's is read from what tippecanoe made. A `why` names the layer when the archive has several,
+such as `usfs: HTTP 503`.)
 
 `status` says what happened to each archive this run: `built`; `kept` (a source failed, came back empty, or shrank by more than half,
 so last week's archive was copied over, and its entry keeps its own `built` date); `current` (not rebuilt in a partial run); or `missing`

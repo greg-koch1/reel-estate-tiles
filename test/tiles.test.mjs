@@ -1,7 +1,7 @@
 // Offline tests of the tiles build: stand-in ArcGIS services and tiles site (test/fixtures.mjs), the real tippecanoe (TIPPECANOE, or on
 // the PATH), and every archive read back with build/pmtiles-read.mjs. The browser check (build/check.mjs) runs against a local server
 // too when Playwright and a Chromium are installed.
-//   TIPPECANOE=/path/to/tippecanoe node --test test/
+//   TIPPECANOE=/path/to/tippecanoe node --test test/tiles.test.mjs
 import {test, before, after} from 'node:test';
 import assert from 'node:assert/strict';
 import {mkdtempSync, readFileSync, existsSync, readdirSync, statSync, rmSync} from 'node:fs';
