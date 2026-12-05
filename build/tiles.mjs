@@ -6,8 +6,8 @@
 // Each layer is downloaded by object id in batches (big layers are listed one grid cell at a time, since one listing of a million streams
 // times out) and written as line-delimited GeoJSON; tippecanoe then makes each archive, named with the build time so a browser never
 // mixes two builds. If a layer fails, comes back empty or shrinks by more than half since last time, the archive published last time is
-// copied from the site and kept. --only rebuilds just the named archives and copies the rest. Writes tiles.json (what the app reads)
-// and index.html (for people).
+// copied from the site and kept. The streams are rebuilt every 28 days and copied in between. --only rebuilds just the named archives
+// (even the streams) and copies the rest. Writes tiles.json (what the app reads) and index.html (for people).
 import {createWriteStream, mkdirSync, mkdtempSync, openSync, writeSync, closeSync, writeFileSync, appendFileSync, statSync, rmSync, realpathSync} from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -41,7 +41,9 @@ const AREAS = ['--coalesce-densest-as-needed', '--detect-shared-borders', '--ext
 // the app reads (in their original case), simplification in degrees (off; 0.00001 is about 1 m), where, a grid in degrees for listing
 // ids cell by cell, a per-feature minimum zoom (number, or function of the properties), batch size and request time limit (ms).
 export const ARCHIVES = {
-  streams: {z: [9, 14], opts: LINES, title: 'Streams', attribution: 'USGS NHDPlus High Resolution',
+  // NHDPlus HR is static (USGS refreshed it in October 2022) and its service struggles with the million-feature download, so the
+  // streams are rebuilt every 28 days and copied from the site in between
+  streams: {z: [9, 14], opts: LINES, title: 'Streams', attribution: 'USGS NHDPlus High Resolution', everyDays: 28,
     about: 'Every NHDPlus HR flowline: name, type, slope, modeled flow and stream order. Small unnamed streams (order 1–2) start at zoom 13.', layers: [
       {id: 'flowlines', url: 'https://hydro.nationalmap.gov/arcgis/rest/services/NHDPlus_HR/MapServer/3', fields: 'gnis_name,fcode,slope,qama,streamorde', off: 0.00001,
         grid: 0.5, minzoom: p => (p.gnis_name || Number(p.streamorde) >= 3 ? null : 13)}]},
@@ -94,7 +96,7 @@ async function each(items, n, fn) {
 }
 
 export async function run(opt) {
-  const {out, site = SITE, fetchFn = fetch, log = console.log, tippecanoe = process.env.TIPPECANOE || 'tippecanoe', retryMs = 2000, perHost = 4, minBatch = 50} = opt;
+  const {out, site = SITE, fetchFn = fetch, log = console.log, tippecanoe = process.env.TIPPECANOE || 'tippecanoe', retryMs = 4000, perHost = 4, minBatch = 50} = opt;
   const built = new Date(opt.now || Date.now()).toISOString(), stamp = stampOf(built);
   const only = opt.only ? new Set(opt.only) : null;
   for (const n of only || []) if (!ARCHIVES[n]) throw new Error(`no archive named ${n}; the archives are ${Object.keys(ARCHIVES).join(', ')}`);
@@ -108,14 +110,16 @@ export async function run(opt) {
     if (h.n >= perHost) await new Promise(r => h.q.push(r)); else h.n++;
     try { return await fn(); } finally { const next = h.q.shift(); if (next) next(); else h.n--; }
   }
-  // a request read whole within its time limit; tried again after 2, 6, 18 and 54 s (not after a 404)
+  // a request read whole within its time limit; tried again after 4, 12, 36 and 108 s (not after a 404). A GET is retried at a
+  // slightly different address, since gateways can answer a repeat of a failed request from their cache at once
   async function get(url, how, {ms = 120000, method = 'GET', body, tries = 5, what} = {}) {
     for (let a = 1; ; a++) {
       try {
         return await slot(new URL(url).host, async () => {
           const c = new AbortController(), t = setTimeout(() => c.abort(new Error(`no answer in ${ms / 1000} s`)), ms);
           try {
-            const r = await fetchFn(url, {method, body, signal: c.signal, headers: {'User-Agent': UA, ...(body ? {'Content-Type': 'application/x-www-form-urlencoded'} : {})}});
+            const u = a > 1 && method === 'GET' ? `${url}${url.includes('?') ? '&' : '?'}try=${a}` : url;
+            const r = await fetchFn(u, {method, body, signal: c.signal, headers: {'User-Agent': UA, ...(body ? {'Content-Type': 'application/x-www-form-urlencoded'} : {})}});
             if (!r.ok) throw Object.assign(new Error(`HTTP ${r.status}`), {status: r.status});
             return await how(r);
           } finally { clearTimeout(t); }
@@ -232,8 +236,12 @@ export async function run(opt) {
   // ---------- each archive ----------
   const archives = {}, t0 = Date.now();
   await Promise.all(Object.entries(ARCHIVES).map(async ([name, A]) => {
-    if (only && !only.has(name)) {
-      archives[name] = await keep(name, 'not rebuilt this run');
+    // an archive rebuilt less often than weekly is copied until it is due (asking for it with --only rebuilds it anyway)
+    const was = prev && prev.archives[name], next = was && A.everyDays ? Date.parse(was.built) + A.everyDays * 864e5 : 0;
+    const why = only && !only.has(name) ? 'not rebuilt this run'
+      : !only && next && Date.parse(built) < next - 432e5 ? `rebuilt every ${A.everyDays} days; next after ${new Date(next).toISOString().slice(0, 10)}` : null;
+    if (why) {
+      archives[name] = await keep(name, why);
       if (archives[name].state === 'kept') archives[name].state = 'current';
       return;
     }

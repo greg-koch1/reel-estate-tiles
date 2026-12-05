@@ -177,24 +177,43 @@ test('the decoder agrees with tippecanoe-decode', {skip: !existsSync(path.join(p
 });
 
 let m2;
-test('a failing or shrunken source keeps the archive published last time', async () => {
-  const svc = arcgis(layers(), {fail: {temps: 500, sma: 'Unable to complete operation.'}, only: {flowlines: [1, 3]}});
+test('a failing or shrunken source keeps the archive published last time; the streams wait for their 28 days', async () => {
+  const svc = arcgis(layers(), {fail: {temps: 500, sma: 'Unable to complete operation.'}, only: {tnm: [1, 2, 3, 4, 5]}});
   m2 = await build('two', {fetchFn: both(BASE, svc, site(BASE, dir('one'))), now: DAY(14)});
   assert.deepEqual(Object.fromEntries(Object.entries(m2.status).map(([n, s]) => [n, s.state])),
-    {streams: 'kept', temps: 'kept', trails: 'built', land: 'kept', cpw: 'built', wildlife: 'built'});
-  assert.equal(m2.status.streams.why, '2 features, down from 5 last time');
+    {streams: 'current', temps: 'kept', trails: 'kept', land: 'kept', cpw: 'built', wildlife: 'built'});
+  assert.equal(m2.status.streams.why, 'rebuilt every 28 days; next after 2027-01-04');
   assert.equal(m2.status.temps.why, 'HTTP 500');
+  assert.equal(m2.status.trails.why, 'tnm: 5 features, down from 19 last time');
   assert.equal(m2.status.land.why, 'ArcGIS error 400: Unable to complete operation.');
-  for (const n of ['streams', 'temps', 'land']) {
+  for (const n of ['streams', 'temps', 'trails', 'land']) {
     assert.deepEqual(m2.archives[n], m1.archives[n], n);
     assert.ok(readFileSync(path.join(dir('two'), m2.archives[n].file)).equals(readFileSync(path.join(dir('one'), m1.archives[n].file))), n);
   }
-  assert.equal(m2.archives.trails.file, 'trails-20261214-1117.pmtiles');
-  assert.equal(svc.log.filter(r => r.key === 'temps').length, 5, 'tried five times');
+  assert.equal(m2.archives.cpw.file, 'cpw-20261214-1117.pmtiles');
+  assert.equal(svc.log.filter(r => r.key === 'flowlines').length, 0, 'the streams service is not asked');
+  const tempTries = svc.log.filter(r => r.key === 'temps');
+  assert.equal(tempTries.length, 5, 'tried five times');
+  assert.deepEqual(tempTries.map(r => new URL(r.url).searchParams.get('try')), [null, '2', '3', '4', '5']);
   assert.equal(readdirSync(dir('two')).filter(f => f.endsWith('.pmtiles')).length, 6);
   const html = readFileSync(dir('two') + '/index.html', 'utf8');
   assert.match(html, /streams-20261207-1117\.pmtiles/);
-  assert.match(html, /trails-20261214-1117\.pmtiles/);
+  assert.match(html, /cpw-20261214-1117\.pmtiles/);
+});
+
+test('the streams are rebuilt once 28 days have passed, or when asked for', async () => {
+  const at = (name, now, only) => build(name, {fetchFn: both(BASE, arcgis(layers()), site(BASE, dir('one'))), now, only});
+  const early = await at('seven', Date.UTC(2027, 0, 3, 11, 17));
+  assert.equal(early.status.streams.state, 'current');
+  assert.equal(early.archives.streams.file, m1.archives.streams.file);
+  const due = await at('eight', Date.UTC(2027, 0, 4, 11, 10), ['streams', 'temps']);
+  assert.equal(due.status.streams.state, 'built');
+  const due2 = await at('nine', Date.UTC(2027, 0, 4, 11, 10));
+  assert.equal(due2.status.streams.state, 'built', 'a few minutes early still counts');
+  assert.equal(due2.archives.streams.file, 'streams-20270104-1110.pmtiles');
+  const asked = await at('ten', DAY(20), ['streams']);
+  assert.equal(asked.status.streams.state, 'built');
+  assert.equal(asked.status.temps.state, 'current');
 });
 
 test('--only rebuilds one archive and copies the rest as they are', async () => {

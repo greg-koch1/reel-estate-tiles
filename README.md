@@ -35,7 +35,8 @@ Field names keep their original case. File names carry the build's UTC date and 
 such as `usfs: HTTP 503`.)
 
 `status` says what happened to each archive this run: `built`; `kept` (a source failed, came back empty, or shrank by more than half,
-so last week's archive was copied over, and its entry keeps its own `built` date); `current` (not rebuilt in a partial run); or `missing`
+so last week's archive was copied over, and its entry keeps its own `built` date); `current` (not rebuilt in a partial run, or the
+streams between their 28-day rebuilds); or `missing`
 (failed with nothing to keep, so it's left out of `archives`).
 
 ## How it runs
@@ -44,8 +45,10 @@ so last week's archive was copied over, and its entry keeps its own `built` date
 
 1. **build:** builds tippecanoe 2.79.0 (cached), runs the offline tests, then `node build/tiles.mjs --out _site`. Each layer is
    downloaded by object id in batches through the agencies' ArcGIS REST services (the million streams are listed one 0.5° cell at a
-   time) and handed to tippecanoe. A failed request is tried again after 2, 6, 18 and 54 s, and a listing cell or batch that keeps
-   failing (USGS's hydro service sometimes answers 504) is asked for in smaller pieces. About 10–20 minutes, most of it the streams.
+   time) and handed to tippecanoe. A failed request is tried again after 4, 12, 36 and 108 s, and a listing cell or batch that keeps
+   failing is asked for in smaller pieces. USGS's hydro service struggles with the million streams (on December 5, 2026 it answered
+   HTTP 504 on two of three runs) and NHDPlus HR hasn't changed since 2022, so the streams are rebuilt only every 28 days and copied in
+   between. A weekly run takes about 5 minutes, one that rebuilds the streams about 20.
 2. **deploy:** publishes `_site` to Pages.
 3. **check:** `build/check.mjs` opens the site in Chrome and reads every archive back with the browser's own `fetch` and byte ranges:
    header, metadata, root directory, the last bytes of the file, and the tile at Big South trailhead on the Cache la Poudre. It fails
@@ -54,6 +57,7 @@ so last week's archive was copied over, and its entry keeps its own `built` date
    workflows after 60 days without activity.
 
 To rebuild only some archives, run the workflow by hand with, for example, `land,cpw`; the others are copied from the site as they are.
+Naming `streams` there rebuilds the streams even before their 28 days are up.
 
 ## Running it locally
 
