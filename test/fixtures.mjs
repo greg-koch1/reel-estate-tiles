@@ -80,7 +80,8 @@ function bbox(g) {
   return b;
 }
 
-// fetch for the ArcGIS services. opt.fail: {key: HTTP status, or an ArcGIS error message, or {times, status}} ; opt.only: {key: ids kept}
+// fetch for the ArcGIS services. opt.fail: {key: HTTP status, or an ArcGIS error message, or {times, status}}; opt.only: {key: ids kept};
+// opt.heavy: {key: {ids, width}}: a gateway timeout (504) for asking more features at once, or listing a wider box, than that
 export function arcgis(data, opt = {}) {
   const byUrl = urls(), log = [], tries = {};
   const f = async (url, init = {}) => {
@@ -95,6 +96,9 @@ export function arcgis(data, opt = {}) {
       if (typeof fail === 'string') return Response.json({error: {code: 400, message: fail}});
       if (tries[key] <= fail.times) return new Response('busy', {status: fail.status});
     }
+    const heavy = opt.heavy && opt.heavy[key];
+    if (heavy && heavy.ids && q.get('objectIds') && q.get('objectIds').split(',').length > heavy.ids) return new Response('gateway timeout', {status: 504});
+    if (heavy && heavy.width && q.get('geometry')) { const [w, , e] = q.get('geometry').split(',').map(Number); if (e - w > heavy.width) return new Response('gateway timeout', {status: 504}); }
     if (!u.pathname.endsWith('/query')) return Response.json({name: key, maxRecordCount: 2000, ...(key === 'cpw_land' || key.startsWith('wild') ? {editingInfo: {lastEditDate: Date.UTC(2026, 10, 30)}} : {})});
     const test = WHERE[q.get('where') || '1=1'];
     if (!test) return Response.json({error: {code: 400, message: `unknown where: ${q.get('where')}`}});

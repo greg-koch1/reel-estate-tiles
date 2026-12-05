@@ -190,7 +190,7 @@ test('a failing or shrunken source keeps the archive published last time', async
     assert.ok(readFileSync(path.join(dir('two'), m2.archives[n].file)).equals(readFileSync(path.join(dir('one'), m1.archives[n].file))), n);
   }
   assert.equal(m2.archives.trails.file, 'trails-20261214-1117.pmtiles');
-  assert.equal(svc.log.filter(r => r.key === 'temps').length, 3, 'tried three times');
+  assert.equal(svc.log.filter(r => r.key === 'temps').length, 5, 'tried five times');
   assert.equal(readdirSync(dir('two')).filter(f => f.endsWith('.pmtiles')).length, 6);
   const html = readFileSync(dir('two') + '/index.html', 'utf8');
   assert.match(html, /streams-20261207-1117\.pmtiles/);
@@ -219,9 +219,29 @@ test('a first build with a broken source leaves that archive out', async () => {
 });
 
 test('a busy service is tried again', async () => {
-  const m = await build('five', {fetchFn: both(BASE, arcgis(layers(), {fail: {usfs: {times: 2, status: 503}}}), site(BASE, null)), now: DAY(7), only: ['trails']});
+  const lines = [], svc = arcgis(layers(), {fail: {usfs: {times: 2, status: 503}}});
+  const m = await build('five', {fetchFn: both(BASE, svc, site(BASE, null)), now: DAY(7), only: ['trails'], log: l => lines.push(l)});
   assert.equal(m.status.trails.state, 'built');
   assert.equal(m.archives.trails.layers.usfs.count, 1);
+  assert.equal(svc.log.filter(r => r.key === 'usfs').length, 5, 'two failures, then the layer info, ids and features');
+  assert.ok(lines.some(l => /^  https:\/\/apps\.fs\.usda\.gov\/.*\/MapServer\/0: HTTP 503; trying again in 0 s$/.test(l)), lines.join('\n'));
+});
+
+test('cells and batches too heavy for a service are asked for in smaller pieces', async () => {
+  const lines = [], svc = arcgis(layers(), {heavy: {flowlines: {width: 0.3}, tnm: {ids: 6}}});
+  const m = await build('six', {fetchFn: both(BASE, svc, site(BASE, null)), now: DAY(7), only: ['streams', 'trails'], minBatch: 5, log: l => lines.push(l)});
+  assert.equal(m.status.streams.state, 'built');
+  assert.equal(m.archives.streams.layers.flowlines.count, 5);
+  const widths = new Set(svc.log.filter(r => r.key === 'flowlines' && r.idsOnly).map(r => { const g = new URL(r.url).searchParams.get('geometry').split(',').map(Number); return +(g[2] - g[0]).toFixed(3); }));
+  assert.ok(widths.has(0.25) && widths.has(0.5), [...widths].join());
+  assert.ok(lines.some(l => /flowlines: listing .* in quarters \(HTTP 504\)/.test(l)));
+  assert.ok(lines.some(l => /^flowlines: 5 ids listed from 135 cells in \d+ s$/.test(l)));
+  assert.ok(lines.includes('flowlines: 100% downloaded after 0 s') || lines.some(l => /^flowlines: 100% downloaded after \d+ s$/.test(l)));
+  assert.equal(m.status.trails.state, 'built');
+  assert.equal(m.archives.trails.layers.tnm.count, 19);
+  const asked = svc.log.filter(r => r.key === 'tnm' && r.ids).map(r => r.ids.split(',').length);
+  assert.ok(asked.includes(20) && asked.includes(10) && asked.includes(5) && asked.every(n => n === 20 || n === 10 || n === 5), asked.join());
+  assert.ok(lines.some(l => /tnm: asking for 20 features in halves \(HTTP 504\)/.test(l)));
 });
 
 // ---------- the browser check, against a local server ----------

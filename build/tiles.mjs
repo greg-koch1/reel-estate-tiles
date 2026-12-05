@@ -94,7 +94,7 @@ async function each(items, n, fn) {
 }
 
 export async function run(opt) {
-  const {out, site = SITE, fetchFn = fetch, log = console.log, tippecanoe = process.env.TIPPECANOE || 'tippecanoe', retryMs = 2000, perHost = 4} = opt;
+  const {out, site = SITE, fetchFn = fetch, log = console.log, tippecanoe = process.env.TIPPECANOE || 'tippecanoe', retryMs = 2000, perHost = 4, minBatch = 50} = opt;
   const built = new Date(opt.now || Date.now()).toISOString(), stamp = stampOf(built);
   const only = opt.only ? new Set(opt.only) : null;
   for (const n of only || []) if (!ARCHIVES[n]) throw new Error(`no archive named ${n}; the archives are ${Object.keys(ARCHIVES).join(', ')}`);
@@ -108,8 +108,8 @@ export async function run(opt) {
     if (h.n >= perHost) await new Promise(r => h.q.push(r)); else h.n++;
     try { return await fn(); } finally { const next = h.q.shift(); if (next) next(); else h.n--; }
   }
-  // a request read whole within its time limit, tried three times (not after a 404)
-  async function get(url, how, {ms = 120000, method = 'GET', body, tries = 3} = {}) {
+  // a request read whole within its time limit; tried again after 2, 6, 18 and 54 s (not after a 404)
+  async function get(url, how, {ms = 120000, method = 'GET', body, tries = 5, what} = {}) {
     for (let a = 1; ; a++) {
       try {
         return await slot(new URL(url).host, async () => {
@@ -122,7 +122,9 @@ export async function run(opt) {
         });
       } catch (e) {
         if (a >= tries || e.status === 404) throw e;
-        await sleep(retryMs * a);
+        const wait = retryMs * 3 ** (a - 1);
+        log(`  ${what || url.split('?')[0]}: ${e.message}; trying again in ${Math.round(wait / 1000)} s`);
+        await sleep(wait);
       }
     }
   }
@@ -146,22 +148,45 @@ export async function run(opt) {
       const cells = [];
       if (L.grid) for (let x = BBOX[0]; x < BBOX[2] - 1e-9; x += L.grid) for (let y = BBOX[1]; y < BBOX[3] - 1e-9; y += L.grid) cells.push([x, y, Math.min(x + L.grid, BBOX[2]), Math.min(y + L.grid, BBOX[3])].map(v => +v.toFixed(6)));
       else cells.push(BBOX);
-      const seen = new Set();
-      await each(cells, 3, async cell => {
-        const j = await arc(`${P.url}/query?where=${where}&${envelope(cell)}&returnIdsOnly=true&f=json`, {ms: 300000});
-        for (const id of j.objectIds || []) seen.add(id);
-      });
+      const seen = new Set(), t0 = Date.now(), name = `${L.id}${L.parts ? ` (${P.url.split('/').pop()})` : ''}`;
+      // a cell that keeps failing is listed as four smaller ones (twice at most)
+      const list = async (cell, depth) => {
+        try {
+          const j = await arc(`${P.url}/query?where=${where}&${envelope(cell)}&returnIdsOnly=true&f=json`, {ms: 300000, tries: 3, what: `${name} ids`});
+          for (const id of j.objectIds || []) seen.add(id);
+        } catch (e) {
+          if (depth >= 2 || e.status === 404) throw e;
+          log(`  ${name}: listing ${cell.join(',')} in quarters (${e.message})`);
+          const [w, s, e2, n] = cell, mx = +((w + e2) / 2).toFixed(6), my = +((s + n) / 2).toFixed(6);
+          for (const c of [[w, s, mx, my], [mx, s, e2, my], [w, my, mx, n], [mx, my, e2, n]]) await list(c, depth + 1);
+        }
+      };
+      await each(cells, 3, cell => list(cell, 0));
       const ids = [...seen].sort((a, b) => a - b), size = L.batch || Math.max(1, Math.min(meta.maxRecordCount || 1000, 500));
+      if (L.grid) log(`${name}: ${ids.length} ids listed from ${cells.length} cells in ${Math.round((Date.now() - t0) / 1000)} s`);
       listed += ids.length;
       const batches = [];
       for (let i = 0; i < ids.length; i += size) batches.push(ids.slice(i, i + size));
-      await each(batches, 3, async b => {
+      // a batch that keeps failing is asked for in halves, down to 50 features (minBatch)
+      const features = async b => {
         const body = `objectIds=${b.join(',')}&outFields=${encodeURIComponent(L.fields || '*')}&returnGeometry=true&outSR=4326` +
           `${L.off ? `&maxAllowableOffset=${L.off}` : ''}&geometryPrecision=6&f=geojson`;
-        const j = await arc(`${P.url}/query`, {method: 'POST', body, ms: L.ms || 180000});
-        if (!Array.isArray(j.features)) throw new Error('a batch came back without features');
+        try {
+          const j = await arc(`${P.url}/query`, {method: 'POST', body, ms: L.ms || 180000, tries: b.length > minBatch ? 3 : 5, what: `${name} features`});
+          if (!Array.isArray(j.features)) throw new Error('a batch came back without features');
+          return j.features;
+        } catch (e) {
+          if (b.length <= minBatch || e.status === 404) throw e;
+          log(`  ${name}: asking for ${b.length} features in halves (${e.message})`);
+          const h = Math.ceil(b.length / 2);
+          return [...await features(b.slice(0, h)), ...await features(b.slice(h))];
+        }
+      };
+      let done = 0, told = 0;
+      await each(batches, 3, async b => {
+        const got = await features(b);
         let s = '';
-        for (const f of j.features) {
+        for (const f of got) {
           if (!f.geometry) continue;
           const p = {};
           for (const [k, v] of Object.entries(f.properties || {})) if (!noise(k) && v !== null && v !== '') { p[k] = v; keys.add(k); }
@@ -173,6 +198,9 @@ export async function run(opt) {
           count++;
         }
         writeSync(fd, s);
+        // progress for the big layers, every quarter
+        done++;
+        while (L.grid && done / batches.length >= (told + 1) / 4) log(`${name}: ${++told * 25}% downloaded after ${Math.round((Date.now() - t0) / 1000)} s`);
       });
     }
     if (!count) throw new Error('no features came back');
@@ -184,7 +212,7 @@ export async function run(opt) {
   // ---------- what the site has published now ----------
   let prev = null;
   try {
-    const j = await get(new URL('tiles.json', site).href, r => r.json(), {tries: 2, ms: 30000});
+    const j = await get(new URL('tiles.json', site).href, r => r.json(), {tries: 2, ms: 30000, what: 'the published tiles.json'});
     if (j && j.v === V && j.archives) prev = j;
   } catch (e) { log(`no published tiles.json (${e.message}); building from scratch`); }
   // copy the published archive into this build, keeping its manifest entry
@@ -192,7 +220,7 @@ export async function run(opt) {
     const p = prev && prev.archives[name];
     if (!p) return {state: 'missing', why};
     try {
-      await get(new URL(p.file, site).href, async r => pipeline(Readable.fromWeb(r.body), createWriteStream(path.join(out, p.file))), {ms: 20 * 60e3});
+      await get(new URL(p.file, site).href, async r => pipeline(Readable.fromWeb(r.body), createWriteStream(path.join(out, p.file))), {ms: 20 * 60e3, what: `the published ${p.file}`});
       if (statSync(path.join(out, p.file)).size !== p.bytes) throw new Error('the copy came back the wrong size');
       return {...p, state: 'kept', why};
     } catch (e) {
