@@ -10,7 +10,7 @@ on:
   workflow_dispatch:
     inputs:
       only:
-        description: 'Rebuild only these archives, comma-separated (streams, temps, trails, land, cpw, wildlife). Empty rebuilds all.'
+        description: 'Rebuild only these archives, comma-separated (streams, temps, trails, land, cpw, wildlife, roads). Empty rebuilds all.'
         required: false
         default: ''
   push:

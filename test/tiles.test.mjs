@@ -45,14 +45,14 @@ test('tile ids follow the PMTiles Hilbert order', () => {
   }
 });
 
-test('first build: six dated archives, tiles.json and the page', () => {
-  assert.deepEqual(Object.keys(m1.archives), ['streams', 'temps', 'trails', 'land', 'cpw', 'wildlife']);
+test('first build: seven dated archives, tiles.json and the page', () => {
+  assert.deepEqual(Object.keys(m1.archives), ['streams', 'temps', 'trails', 'land', 'cpw', 'wildlife', 'roads']);
   assert.equal(m1.built, '2026-12-07T11:17:00.000Z');
   const files = readdirSync(dir('one')).sort();
-  assert.deepEqual(files, ['.nojekyll', 'cpw-20261207-1117.pmtiles', 'index.html', 'land-20261207-1117.pmtiles', 'streams-20261207-1117.pmtiles', 'temps-20261207-1117.pmtiles',
-    'tiles.json', 'trails-20261207-1117.pmtiles', 'wildlife-20261207-1117.pmtiles']);
+  assert.deepEqual(files, ['.nojekyll', 'cpw-20261207-1117.pmtiles', 'index.html', 'land-20261207-1117.pmtiles', 'roads-20261207-1117.pmtiles', 'streams-20261207-1117.pmtiles',
+    'temps-20261207-1117.pmtiles', 'tiles.json', 'trails-20261207-1117.pmtiles', 'wildlife-20261207-1117.pmtiles']);
   assert.deepEqual(JSON.parse(readFileSync(dir('one') + '/tiles.json', 'utf8')), m1);
-  const zooms = {streams: [9, 14], temps: [8, 13], trails: [9, 14], land: [5, 13], cpw: [6, 14], wildlife: [5, 12]};
+  const zooms = {streams: [9, 14], temps: [8, 13], trails: [9, 14], land: [5, 13], cpw: [6, 14], wildlife: [5, 12], roads: [7, 14]};
   for (const [n, a] of Object.entries(m1.archives)) {
     assert.equal(m1.status[n].state, 'built', n);
     assert.equal(a.bytes, statSync(path.join(dir('one'), a.file)).size, n);
@@ -63,7 +63,7 @@ test('first build: six dated archives, tiles.json and the page', () => {
   }
   const count = Object.fromEntries(Object.entries(m1.archives).map(([n, a]) => [n, Object.fromEntries(Object.entries(a.layers).map(([k, v]) => [k, v.count]))]));
   assert.deepEqual(count, {streams: {flowlines: 5}, temps: {temps: 2}, trails: {usfs: 1, nps: 1, tnm: 19, mvum: 1}, land: {sma: 2},
-    cpw: {cutthroat: 1, native: 1, cpw_land: 1, regs_streams: 1, regs_lakes: 1, regs_properties: 1, regs_ends: 2}, wildlife: {wildlife: 33}});
+    cpw: {cutthroat: 1, native: 1, cpw_land: 1, regs_streams: 1, regs_lakes: 1, regs_properties: 1, regs_ends: 2}, wildlife: {wildlife: 33}, roads: {highways: 8, roads: 3}});
   assert.deepEqual(m1.archives.land.layers.sma.fields, ['ADMIN_AGENCY_CODE', 'ADMIN_UNIT_NAME']);
   assert.deepEqual(m1.archives.cpw.layers.cutthroat.fields, []);
   assert.deepEqual(m1.archives.cpw.layers.regs_streams.fields, ['REGULATION', 'WATERNAME']);
@@ -77,6 +77,37 @@ test('first build: six dated archives, tiles.json and the page', () => {
   for (const a of Object.values(m1.archives)) assert.ok(html.includes(`href="${a.file}"`), a.file);
   assert.match(html, /neither legal documents nor land surveys/);
   assert.doesNotMatch(html, /Not available this week/);
+});
+
+test('roads: route shields, names and Forest Service numbers, segments joined, nothing to label left out', async () => {
+  const R = m1.archives.roads.layers;
+  // highways: I-25's two segments and CO 14's three become one line each, so 8 segments make 5 lines; the unnamed local road is left out
+  assert.deepEqual([R.highways.count, R.highways.lines, R.roads.count, R.roads.lines, R.roads.skipped, R.highways.skipped], [8, 5, 3, 3, 1, undefined]);
+  assert.deepEqual(R.highways.fields, ['k', 'n', 'ref']);
+  assert.deepEqual(R.roads.fields, ['fs', 'n']);
+  assert.equal(R.highways.parts, 3);
+  assert.equal(R.highways.source, 'https://carto.nationalmap.gov/arcgis/rest/services/transportation/MapServer');
+  const ar = open(dir('one'), m1, 'roads');
+  // CO 14 past the spot is one line, its three segments joined in order
+  const hw = (await tileAtSpot(ar, 13)).highways;
+  const co14 = hw.features.filter(f => f.properties.ref === '14');
+  assert.equal(co14.length, 1);
+  assert.deepEqual({...co14[0].properties}, {k: 'st', ref: '14', n: 'Poudre Canyon Hwy'});
+  assert.deepEqual({...hw.features.find(f => f.properties.n === 'Long Draw Rd').properties}, {n: 'Long Draw Rd'});
+  // local and 4WD roads only from zoom 12: an all-capitals name in title case and a Forest Service number, no unnamed road
+  assert.ok(!('roads' in (await tileAtSpot(ar, 11))));
+  const loc = (await tileAtSpot(ar, 12)).roads;
+  assert.deepEqual(loc.features.map(f => ({...f.properties})).sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b))), [{fs: '156'}, {n: 'Rabbit Gulch'}]);
+  // the interstate is one line with its shield and no name; the business route has a name and no shield; US 287 is a shield only
+  const i25 = (await tileAtSpot(ar, 9, [-104.99, 40.55])).highways.features.filter(f => f.properties.ref === '25');
+  assert.deepEqual(i25.map(f => ({...f.properties})), [{k: 'i', ref: '25'}]);
+  const bus = (await tileAtSpot(ar, 12, [-104.80, 39.92])).highways.features;
+  assert.deepEqual(bus.map(f => ({...f.properties})), [{n: 'Business 25'}]);
+  const us = (await tileAtSpot(ar, 9, [-105.08, 40.57])).highways.features.filter(f => f.properties.ref === '287');
+  assert.deepEqual(us.map(f => ({...f.properties})), [{k: 'us', ref: '287'}]);
+  // state routes and unnumbered roads from zoom 9
+  const z8 = (await tileAtSpot(ar, 8)) || {};
+  assert.ok(!(z8.highways && z8.highways.features.some(f => f.properties.ref === '14')));
 });
 
 test('streams: every flowline, small unnamed ones from zoom 13, listed cell by cell', async () => {
@@ -181,21 +212,22 @@ test('a failing or shrunken source keeps the archive published last time; the st
   const svc = arcgis(layers(), {fail: {temps: 500, sma: 'Unable to complete operation.'}, only: {tnm: [1, 2, 3, 4, 5]}});
   m2 = await build('two', {fetchFn: both(BASE, svc, site(BASE, dir('one'))), now: DAY(14)});
   assert.deepEqual(Object.fromEntries(Object.entries(m2.status).map(([n, s]) => [n, s.state])),
-    {streams: 'current', temps: 'kept', trails: 'kept', land: 'kept', cpw: 'built', wildlife: 'built'});
+    {streams: 'current', temps: 'kept', trails: 'kept', land: 'kept', cpw: 'built', wildlife: 'built', roads: 'current'});
   assert.equal(m2.status.streams.why, 'rebuilt every 28 days; next after 2027-01-04');
+  assert.equal(m2.status.roads.why, 'rebuilt every 28 days; next after 2027-01-04');
   assert.equal(m2.status.temps.why, 'HTTP 500');
   assert.equal(m2.status.trails.why, 'tnm: 5 features, down from 19 last time');
   assert.equal(m2.status.land.why, 'ArcGIS error 400: Unable to complete operation.');
-  for (const n of ['streams', 'temps', 'trails', 'land']) {
+  for (const n of ['streams', 'temps', 'trails', 'land', 'roads']) {
     assert.deepEqual(m2.archives[n], m1.archives[n], n);
     assert.ok(readFileSync(path.join(dir('two'), m2.archives[n].file)).equals(readFileSync(path.join(dir('one'), m1.archives[n].file))), n);
   }
   assert.equal(m2.archives.cpw.file, 'cpw-20261214-1117.pmtiles');
-  assert.equal(svc.log.filter(r => r.key === 'flowlines').length, 0, 'the streams service is not asked');
+  assert.equal(svc.log.filter(r => r.key === 'flowlines' || /^tnm\d/.test(r.key || '')).length, 0, 'the streams and roads services are not asked');
   const tempTries = svc.log.filter(r => r.key === 'temps');
   assert.equal(tempTries.length, 5, 'tried five times');
   assert.deepEqual(tempTries.map(r => new URL(r.url).searchParams.get('try')), [null, '2', '3', '4', '5']);
-  assert.equal(readdirSync(dir('two')).filter(f => f.endsWith('.pmtiles')).length, 6);
+  assert.equal(readdirSync(dir('two')).filter(f => f.endsWith('.pmtiles')).length, 7);
   const html = readFileSync(dir('two') + '/index.html', 'utf8');
   assert.match(html, /streams-20261207-1117\.pmtiles/);
   assert.match(html, /cpw-20261214-1117\.pmtiles/);
@@ -233,7 +265,7 @@ test('a first build with a broken source leaves that archive out', async () => {
   assert.equal(m.status.wildlife.state, 'missing');
   assert.equal(m.status.wildlife.why, 'HTTP 500');
   assert.ok(!m.archives.wildlife);
-  assert.equal(Object.keys(m.archives).length, 5);
+  assert.equal(Object.keys(m.archives).length, 6);
   assert.match(readFileSync(dir('four') + '/index.html', 'utf8'), /Not available this week:<\/p><ul><li>wildlife: /);
 });
 

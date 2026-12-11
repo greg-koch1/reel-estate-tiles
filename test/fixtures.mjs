@@ -9,6 +9,9 @@ const box = ([x, y], r, props) => ({props, geometry: {type: 'Polygon', coordinat
 const line = (coords, props) => ({props, geometry: {type: 'LineString', coordinates: coords}});
 const point = (c, props) => ({props, geometry: {type: 'Point', coordinates: c}});
 const shape = {Shape_Length: 0.0123};
+// a road as USGS's transportation service stores it: every route and name field, most of them empty
+const road = p => ({permanent_identifier: '{ABC}', interstate: null, us_route: null, state_route: null, interstate_a: null, us_route_a: null, state_route_a: null,
+  county_route: null, federal_lands_route: null, name: null, mtfcc_code: 'S1400', ...p});
 
 // features per layer id (url's last part identifies the layer); props as the service stores them
 export function layers() {
@@ -47,7 +50,22 @@ export function layers() {
     regs_streams: [line([[-105.83, 40.61], [-105.8044, 40.6286]], {OBJECTID: 1, WATERNAME: 'Cache la Poudre River', REGULATION: 'Artificial flies and lures only', ...shape})],
     regs_lakes: [box([-105.9, 40.55], 0.01, {OBJECTID: 2, WATERNAME: 'Chambers Lake', REGULATION: 'Bag limit 2', Shape_Area: 0.0001, ...shape})],
     regs_properties: [box([-105.183, 40.633], 0.005, {OBJECTID: 3, PROP_NAME: 'Watson Lake', REGULATION: 'No boats'})],
-    regs_ends: [point([-105.83, 40.61], {OBJECTID: 4, ORIG_FID: 40, LOC_ID: 'P12', ANGLE: 35}), point([-105.8044, 40.6286], {OBJECTID: 5, ORIG_FID: 41, LOC_ID: 'P12', ANGLE: 210})]
+    regs_ends: [point([-105.83, 40.61], {OBJECTID: 4, ORIG_FID: 40, LOC_ID: 'P12', ANGLE: 35}), point([-105.8044, 40.6286], {OBJECTID: 5, ORIG_FID: 41, LOC_ID: 'P12', ANGLE: 210})],
+    // USGS transportation: an interstate in two segments, a business route, a US highway named only by its number
+    tnm29: [line([[-104.99, 40.50], [-104.99, 40.55]], road({name: 'I- 25', interstate: '25', interstate_a: '25'})),
+      line([[-104.99, 40.55], [-104.99, 40.60]], road({name: 'I- 25', interstate: '25', interstate_a: '25'}))],
+    tnm30: [line([[-104.80, 39.90], [-104.80, 39.95]], road({name: 'Business 25', interstate: 'Bus,25', interstate_a: 'Bus,25'})),
+      line([[-105.08, 40.55], [-105.08, 40.60]], road({name: 'US Hwy 287', us_route: '287,34', us_route_a: '287'}))],
+    // CO 14 up the canyon past the spot, in three segments (the middle one stored backwards), and an unnumbered connecting road
+    tnm31: [line([[-105.83, 40.62], [-105.81, 40.625]], road({name: 'Poudre Canyon Hwy', state_route: '14', state_route_a: '14'})),
+      line([[-105.80, 40.632], [-105.81, 40.625]], road({name: 'Poudre Canyon Hwy', state_route: '14', state_route_a: '14'})),
+      line([[-105.80, 40.632], [-105.78, 40.64]], road({name: 'Poudre Canyon Hwy', state_route: '14', state_route_a: '14'})),
+      line([[-105.81, 40.62], [-105.80, 40.61]], road({name: 'Long Draw Rd'}))],
+    // a county road crossing the listing grid's line at -105.5 (listed by two cells), a road with no name, an all-capitals name
+    tnm32: [line([[-105.52, 40.62], [-105.48, 40.63]], road({name: 'Co Rd 63E'})), line([[-105.805, 40.629], [-105.806, 40.631]], road({name: null})),
+      line([[-105.803, 40.627], [-105.801, 40.626]], road({name: 'RABBIT GULCH'}))],
+    // a Forest Service road with only its number
+    tnm35: [line([[-105.807, 40.628], [-105.81, 40.632]], road({name: null, federal_lands_route: '156.0'}))]
   };
   WILD.forEach((lid, k) => {
     const at = lid === 33 ? SPOT : [-108.5 + (k % 11) * 0.5, 37.5 + Math.floor(k / 11)];
@@ -62,7 +80,7 @@ export function layers() {
 export function urls() {
   const m = {};
   for (const A of Object.values(ARCHIVES)) for (const L of A.layers) {
-    if (L.parts) for (const P of L.parts) m[P.url] = `wild${P.props.lid}`;
+    if (L.parts) for (const P of L.parts) m[P.url] = P.props && P.props.lid ? `wild${P.props.lid}` : `tnm${P.url.split('/').pop()}`;
     else m[L.url] = L.id;
   }
   return m;

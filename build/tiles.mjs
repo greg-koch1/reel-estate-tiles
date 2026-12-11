@@ -8,7 +8,8 @@
 // mixes two builds. If a layer fails, comes back empty or shrinks by more than half since last time, the archive published last time is
 // copied from the site and kept. The streams are rebuilt every 28 days and copied in between. --only rebuilds just the named archives
 // (even the streams) and copies the rest. Writes tiles.json (what the app reads) and index.html (for people).
-import {createWriteStream, mkdirSync, mkdtempSync, openSync, writeSync, closeSync, writeFileSync, appendFileSync, statSync, rmSync, realpathSync} from 'node:fs';
+import {createWriteStream, createReadStream, mkdirSync, mkdtempSync, openSync, writeSync, closeSync, writeFileSync, appendFileSync, statSync, rmSync, renameSync, realpathSync} from 'node:fs';
+import readline from 'node:readline';
 import os from 'node:os';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
@@ -26,6 +27,8 @@ const UA = 'ReelEstate-tiles-build (+https://github.com/greg-koch1/reel-estate-t
 const FS = 'https://apps.fs.usda.gov/arcx/rest/services/EDW';
 const AGOL = 'https://services5.arcgis.com/ttNGmDvKQA7oeDQ3/ArcGIS/rest/services';
 const FA = 'https://ndismaps.nrel.colostate.edu/arcgis/rest/services/FishingAtlas2025';
+const TNM = 'https://carto.nationalmap.gov/arcgis/rest/services/transportation/MapServer';
+const ROADF = 'name,interstate,us_route,state_route,interstate_a,us_route_a,state_route_a,federal_lands_route';
 const MVUM = 'name,id,symbol,mvum_symbol_name,seasonal,passengervehicle,passengervehicle_datesopen,highclearancevehicle,highclearancevehicle_datesopen,' +
   'atv,atv_datesopen,motorcycle,motorcycle_datesopen,operationalmaintlevel,surfacetype';
 // the app's 33 CPW wildlife layers; elk highway crossings (34) and migration corridors (40) also hold mule deer features the app leaves out
@@ -37,9 +40,29 @@ const CPW_NOTE = 'These maps are a product and property of Colorado Parks and Wi
 const LINES = ['--drop-densest-as-needed', '--extend-zooms-if-still-dropping'];
 const AREAS = ['--coalesce-densest-as-needed', '--detect-shared-borders', '--extend-zooms-if-still-dropping'];
 
+// Road labels for the app: the route number and shield kind (interstate, US or state highway; a business route gets no shield), the
+// road's name when it says more than the route number (all-capital names in title case), and the Forest Service road number. A road with
+// none of these has nothing to label and is left out
+const routeNo = v => { const s = String(v == null ? '' : v); return /bus/i.test(s) ? null : s.split(',').map(x => x.trim()).find(x => /^\d{1,3}[A-Z]?$/.test(x)) || null; };
+const ROUTE_NAME = /^(I-? ?\d+[A-Z]?|U ?S (Hwy|Highway|Route) \d+[A-Z]?|(State|Co|Colorado) (Hwy|Highway) \d+[A-Z]?|Hwy \d+[A-Z]?)$/i;
+export function roadProps(p) {
+  const o = {};
+  for (const [k, a, b] of [['i', 'interstate_a', 'interstate'], ['us', 'us_route_a', 'us_route'], ['st', 'state_route_a', 'state_route']]) {
+    const r = routeNo(p[a]) || routeNo(p[b]);
+    if (r) { o.k = k; o.ref = r; break; }
+  }
+  let n = String(p.name == null ? '' : p.name).replace(/\s+/g, ' ').trim();
+  if (n === n.toUpperCase() && /[A-Z]{2}/.test(n)) n = n.toLowerCase().replace(/(^|[\s\-/(])([a-z])/g, (m, a, c) => a + c.toUpperCase());
+  if (n && !(o.ref && ROUTE_NAME.test(n))) o.n = n;
+  const fs = String(p.federal_lands_route == null ? '' : p.federal_lands_route).trim().replace(/\.0+$/, '');
+  if (fs && !/^0*$/.test(fs)) o.fs = fs;
+  return o.ref || o.n || o.fs ? o : null;
+}
+
 // Each archive: zooms, tippecanoe settings and layers. A layer: url (or parts, each with a url, where and extra properties), the fields
 // the app reads (in their original case), simplification in degrees (off; 0.00001 is about 1 m), where, a grid in degrees for listing
-// ids cell by cell, a per-feature minimum zoom (number, or function of the properties), batch size and request time limit (ms).
+// ids cell by cell, a per-feature minimum zoom (number, or function of the properties), batch size and request time limit (ms), map
+// (a function from a feature's properties to the ones kept, or null to leave it out) and merge (join lines end to end; see mergeLines).
 export const ARCHIVES = {
   // NHDPlus HR is static (USGS refreshed it in October 2022) and its service struggles with the million-feature download, so the
   // streams are rebuilt every 28 days and copied from the site in between
@@ -74,7 +97,16 @@ export const ARCHIVES = {
   wildlife: {z: [5, 12], opts: AREAS, title: 'CPW wildlife', attribution: 'Colorado Parks and Wildlife', note: CPW_NOTE,
     about: "The app's 33 CPW species layers in one tile layer; lid is the CPW layer id.", layers: [
       {id: 'wildlife', fields: 'FID', off: 0.00005,
-        parts: WILD.map(lid => ({url: `${AGOL}/CPWSpeciesData/FeatureServer/${lid}`, where: lid === 34 || lid === 40 ? NO_DEER : undefined, props: {lid}}))}]}
+        parts: WILD.map(lid => ({url: `${AGOL}/CPWSpeciesData/FeatureServer/${lid}`, where: lid === 34 || lid === 40 ? NO_DEER : undefined, props: {lid}}))}]},
+  // road labels for Satellite: USGS's own label service repeats a name or shield on every segment between intersections. Roads change
+  // slowly and the 613,000 local roads are a heavy download, so like the streams they are rebuilt every 28 days
+  roads: {z: [7, 14], opts: LINES, title: 'Road names', attribution: 'USGS National Transportation Dataset', everyDays: 28,
+    about: "Route numbers, road names and Forest Service road numbers for the app's labels on Satellite, each road's segments joined end to end. Local and 4WD roads start at zoom 12.", layers: [
+      // controlled-access and secondary highways, and local connecting roads (which hold canyon highways such as CO 14)
+      {id: 'highways', fields: ROADF, off: 0.00005, merge: true, map: roadProps, minzoom: p => (p.k === 'i' || p.k === 'us' ? null : 9),
+        parts: [29, 30, 31].map(l => ({url: `${TNM}/${l}`}))},
+      // local and 4WD roads
+      {id: 'roads', fields: ROADF, off: 0.00005, merge: true, map: roadProps, minzoom: 12, grid: 0.5, parts: [32, 35].map(l => ({url: `${TNM}/${l}`}))}]}
 };
 // fields ArcGIS adds that the tiles don't need
 const noise = k => /^(objectid|fid|orig_fid|globalid)$/i.test(k) || /^shape/i.test(k) || /^st_(length|area)\(/i.test(k);
@@ -140,7 +172,7 @@ export async function run(opt) {
 
   // ---------- one layer to line-delimited GeoJSON ----------
   async function download(L, fd) {
-    let count = 0, listed = 0, edited = 0;
+    let count = 0, listed = 0, edited = 0, skipped = 0;
     const keys = new Set();
     for (const P of L.parts || [L]) {
       const where = encodeURIComponent(P.where || L.where || '1=1');
@@ -192,9 +224,11 @@ export async function run(opt) {
         let s = '';
         for (const f of got) {
           if (!f.geometry) continue;
-          const p = {};
-          for (const [k, v] of Object.entries(f.properties || {})) if (!noise(k) && v !== null && v !== '') { p[k] = v; keys.add(k); }
+          let p = {};
+          for (const [k, v] of Object.entries(f.properties || {})) if (!noise(k) && v !== null && v !== '') p[k] = v;
           Object.assign(p, P.props || {});
+          if (L.map && !(p = L.map(p))) { skipped++; continue; }
+          for (const k in p) keys.add(k);
           const feat = {type: 'Feature', properties: p, geometry: f.geometry};
           const mz = typeof L.minzoom === 'function' ? L.minzoom(p) : L.minzoom;
           if (mz != null) feat.tippecanoe = {minzoom: mz};
@@ -208,9 +242,9 @@ export async function run(opt) {
       });
     }
     if (!count) throw new Error('no features came back');
-    if (count < listed * 0.9) throw new Error(`only ${count} of ${listed} features came back`);
+    if (count + skipped < listed * 0.9) throw new Error(`only ${count + skipped} of ${listed} features came back`);
     const source = L.parts ? L.parts[0].url.replace(/\/\d+$/, '') : L.url;
-    return {count, fields: [...keys].sort().slice(0, 60), source, ...(L.parts ? {parts: L.parts.length} : {}), ...(edited ? {edited: new Date(edited).toISOString()} : {})};
+    return {count, ...(skipped ? {skipped} : {}), fields: [...keys].sort().slice(0, 60), source, ...(L.parts ? {parts: L.parts.length} : {}), ...(edited ? {edited: new Date(edited).toISOString()} : {})};
   }
 
   // ---------- what the site has published now ----------
@@ -252,6 +286,7 @@ export async function run(opt) {
         // errors name the layer when the archive has several
         const which = A.layers.length > 1 ? `${L.id}: ` : '';
         try { layers[L.id] = await download(L, fd); } catch (e) { throw new Error(`${which}${e.message}`); } finally { closeSync(fd); }
+        if (L.merge) layers[L.id].lines = await mergeLines(file);
         const was = before && before[L.id] && before[L.id].count;
         if (was && layers[L.id].count < was / 2) throw new Error(`${which}${layers[L.id].count} features, down from ${was} last time`);
         files.push([L.id, file]);
@@ -302,6 +337,58 @@ export async function run(opt) {
   return manifest;
 }
 
+// Joins a layer's lines end to end where they share an end point and every property (and minimum zoom), so a road is one line the app can
+// label once per stretch instead of once per segment between intersections. At a junction it carries on along any one matching segment.
+// Reads and rewrites the line-delimited file; returns how many lines are left.
+export async function mergeLines(file) {
+  const groups = new Map();
+  for await (const s of readline.createInterface({input: createReadStream(file), crlfDelay: Infinity})) {
+    if (!s) continue;
+    const f = JSON.parse(s), g = f.geometry;
+    const parts = g.type === 'LineString' ? [g.coordinates] : g.type === 'MultiLineString' ? g.coordinates : [];
+    const key = JSON.stringify([f.properties, f.tippecanoe || null]);
+    let grp = groups.get(key);
+    if (!grp) groups.set(key, grp = {props: f.properties, tc: f.tippecanoe, lines: []});
+    for (const c of parts) if (c.length > 1) grp.lines.push(c);
+  }
+  const tmp = `${file}.merged`, fd = openSync(tmp, 'w');
+  let n = 0, buf = '';
+  for (const {props, tc, lines} of groups.values()) {
+    for (const c of chainLines(lines)) {
+      buf += JSON.stringify({type: 'Feature', properties: props, ...(tc ? {tippecanoe: tc} : {}), geometry: {type: 'LineString', coordinates: c}}) + '\n';
+      n++;
+      if (buf.length > 1 << 20) { writeSync(fd, buf); buf = ''; }
+    }
+  }
+  writeSync(fd, buf);
+  closeSync(fd);
+  renameSync(tmp, file);
+  return n;
+}
+export function chainLines(lines) {
+  const at = new Map(), used = new Uint8Array(lines.length), k = c => `${c[0]},${c[1]}`;
+  lines.forEach((c, i) => { for (const e of [k(c[0]), k(c[c.length - 1])]) (at.get(e) || at.set(e, []).get(e)).push(i); });
+  const next = e => { for (const j of at.get(e) || []) if (!used[j]) return j; return -1; };
+  const out = [];
+  for (let i = 0; i < lines.length; i++) {
+    if (used[i]) continue;
+    used[i] = 1;
+    let cur = lines[i].slice();
+    for (const fwd of [true, false]) {
+      for (;;) {
+        const end = fwd ? cur[cur.length - 1] : cur[0], j = next(k(end));
+        if (j < 0) break;
+        used[j] = 1;
+        let c = lines[j];
+        if (fwd) { if (k(c[0]) !== k(end)) c = c.slice().reverse(); cur = cur.concat(c.slice(1)); }
+        else { if (k(c[c.length - 1]) !== k(end)) c = c.slice().reverse(); cur = c.slice(0, -1).concat(cur); }
+      }
+    }
+    out.push(cur);
+  }
+  return out;
+}
+
 // the page at the site's address: what each archive holds, where it comes from, and the terms
 function page(m) {
   const esc = s => String(s).replace(/[&<>"]/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;'})[c]);
@@ -323,7 +410,8 @@ ${rows}
 <ul><li>Streams: USGS NHDPlus High Resolution, public domain. Stream temperatures: USDA Forest Service NorWeST.</li>
 <li>Trails and roads: USDA Forest Service trails and Motor Vehicle Use Map, National Park Service trails, USGS National Digital Trails.</li>
 <li>Land status: Bureau of Land Management Surface Management Agency data, public domain. Boundaries here are simplified to about 2 m. BLM: these data are neither legal documents nor land surveys.</li>
-<li>Habitat, special regulations, public access properties and wildlife: Colorado Parks and Wildlife. ${esc(CPW_NOTE)}</li></ul>
+<li>Habitat, special regulations, public access properties and wildlife: Colorado Parks and Wildlife. ${esc(CPW_NOTE)}</li>
+<li>Road names and route numbers: USGS National Transportation Dataset, public domain.</li></ul>
 <p>Built by <a href="https://github.com/greg-koch1/reel-estate-tiles">github.com/greg-koch1/reel-estate-tiles</a>.</p>
 </body></html>
 `;
