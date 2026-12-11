@@ -330,7 +330,7 @@ test('the browser check reads every archive through byte ranges', {skip: !chromi
         assert.ok(res.archives.cpw.spot.includes('inside cutthroat (unnamed)'));
         assert.deepEqual(res.acceptEncoding, ['identity']);
       } else {
-        assert.equal(res.failures.length, 6, mode);
+        assert.equal(res.failures.length, Object.keys(m1.archives).length, mode);
         // Chromium refuses a compressed range outright; either way the check fails it
         assert.match(res.failures[0], mode === 'gzip' ? /came back gzip-encoded|the browser could not read it/ : /HTTP 200, not 206/);
       }
