@@ -62,7 +62,8 @@ export function roadProps(p) {
 // Each archive: zooms, tippecanoe settings and layers. A layer: url (or parts, each with a url, where and extra properties), the fields
 // the app reads (in their original case), simplification in degrees (off; 0.00001 is about 1 m), where, a grid in degrees for listing
 // ids cell by cell, a per-feature minimum zoom (number, or function of the properties), batch size and request time limit (ms), map
-// (a function from a feature's properties to the ones kept, or null to leave it out) and merge (join lines end to end; see mergeLines).
+// (a function from a feature's properties to the ones kept, or null to leave it out), merge (join lines end to end; see mergeLines) and
+// backup (a copy of the same layer, used when the source fails or comes back with under half of last time's features).
 export const ARCHIVES = {
   // NHDPlus HR is static (USGS refreshed it in October 2022) and its service struggles with the million-feature download, so the
   // streams are rebuilt every 28 days and copied from the site in between
@@ -76,7 +77,10 @@ export const ARCHIVES = {
   trails: {z: [9, 14], opts: LINES, title: 'Trails and forest roads', attribution: 'USDA Forest Service, National Park Service, USGS',
     about: 'National Forest trails, National Park trails, USGS National Digital Trails and Motor Vehicle Use Map roads.', layers: [
       {id: 'usfs', url: `${FS}/EDW_TrailNFSPublish_01/MapServer/0`, fields: 'trail_name,trail_no,trail_class,allowed_terra_use,gis_miles', off: 0.00001},
-      {id: 'nps', url: 'https://mapservices.nps.gov/arcgis/rest/services/NationalDatasets/NPS_Public_Trails/MapServer/0', fields: 'TRLNAME,TRLCLASS,TRLUSE,UNITNAME,SEASONAL,SEASDESC', off: 0.00001},
+      // the GeoPlatform copy (September 2026) is the backup: in December the Park Service service dropped about two thirds of the
+      // country's trails, Rocky Mountain National Park's among them
+      {id: 'nps', url: 'https://mapservices.nps.gov/arcgis/rest/services/NationalDatasets/NPS_Public_Trails/MapServer/0', fields: 'TRLNAME,TRLCLASS,TRLUSE,UNITNAME,SEASONAL,SEASDESC', off: 0.00001,
+        backup: 'https://services2.arcgis.com/FiaPA4ga0iQKduv3/arcgis/rest/services/National_Park_Service_Trails/FeatureServer/0'},
       {id: 'tnm', url: 'https://carto.nationalmap.gov/arcgis/rest/services/transportation/MapServer/37', off: 0.00001,
         fields: 'name,trailnumber,hikerpedestrian,packsaddle,bicycle,motorcycle,ohvover50inches,lengthmiles,primarytrailmaintainer'},
       {id: 'mvum', url: `${FS}/EDW_MVUM_01/MapServer/1`, fields: MVUM, off: 0.00001}]},
@@ -268,7 +272,7 @@ export async function run(opt) {
   }
 
   // ---------- each archive ----------
-  const archives = {}, t0 = Date.now();
+  const archives = {}, warnings = [], t0 = Date.now();
   await Promise.all(Object.entries(ARCHIVES).map(async ([name, A]) => {
     // an archive rebuilt less often than weekly is copied until it is due (asking for it with --only rebuilds it anyway)
     const pub = prev && prev.archives[name], next = pub && A.everyDays ? Date.parse(pub.built) + A.everyDays * 864e5 : 0;
@@ -282,14 +286,24 @@ export async function run(opt) {
     const started = Date.now(), layers = {}, files = [], before = pub && pub.layers;
     try {
       for (const L of A.layers) {
-        const file = path.join(work, `${name}-${L.id}.ndjson`), fd = openSync(file, 'w');
+        const file = path.join(work, `${name}-${L.id}.ndjson`);
         // errors name the layer when the archive has several
         const which = A.layers.length > 1 ? `${L.id}: ` : '';
-        try { layers[L.id] = await download(L, fd); } catch (e) { throw new Error(`${which}${e.message}`); } finally { closeSync(fd); }
-        if (L.merge) layers[L.id].lines = await mergeLines(file);
         const was = before && before[L.id] && before[L.id].count;
-        if (was && layers[L.id].count < was / 2) throw new Error(`${which}${layers[L.id].count} features, down from ${was} last time`);
+        const fetchLayer = async url => {
+          const fd = openSync(file, 'w');
+          try { return await download(url === L.url ? L : {...L, url}, fd); } finally { closeSync(fd); }
+        };
+        const check = got => { if (was && got.count < was / 2) throw new Error(`${got.count} features, down from ${was} last time`); return got; };
+        try { layers[L.id] = check(await fetchLayer(L.url)); } catch (e) {
+          if (!L.backup) throw new Error(`${which}${e.message}`);
+          log(`${name}/${L.id}: ${e.message}; using the backup copy`);
+          try { layers[L.id] = {...check(await fetchLayer(L.backup)), backup: e.message}; }
+          catch (e2) { throw new Error(`${which}${e.message}; the backup copy: ${e2.message}`); }
+          warnings.push([`${name}/${L.id} from its backup`, `the source: ${e.message}`]);
+        }
         files.push([L.id, file]);
+        if (L.merge) layers[L.id].lines = await mergeLines(file);
         log(`${name}/${L.id}: ${layers[L.id].count} features`);
       }
       const file = `${name}-${stamp}.pmtiles`, dest = path.join(out, file);
@@ -333,6 +347,7 @@ export async function run(opt) {
     const esc = s => String(s).replace(/%/g, '%25').replace(/\r/g, '%0D').replace(/\n/g, '%0A');
     log(`::notice title=Tiles::${esc(rows.map(r => `${r[0]} ${r[1]}${r[2] ? ` (${r[2]} MB)` : ''}`).join(', '))}`);
     for (const r of rows) if (r[1] === 'kept' || r[1] === 'missing') log(`::warning title=${r[0]} ${r[1]}::${esc(r[5] || 'see the log')}`);
+    for (const [t, m] of warnings) log(`::warning title=${esc(t)}::${esc(m)}`);
   }
   return manifest;
 }

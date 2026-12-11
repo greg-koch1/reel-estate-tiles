@@ -30,7 +30,9 @@ export function layers() {
       line([[-107.0, 39.0], [-107.1, 39.1]], {s1_93_11: -9999, gnis_name: 'No Model Creek'})
     ],
     usfs: [line([[-105.8046, 40.6281], [-105.81, 40.62], [-105.83, 40.60]], {trail_name: 'BIG SOUTH', trail_no: '944', trail_class: '3', allowed_terra_use: '1', gis_miles: 6.8})],
-    nps: [line([[-105.68, 40.34], [-105.66, 40.35]], {TRLNAME: 'Bear Lake Trail', TRLCLASS: 'Class 4', TRLUSE: 'Hiker', UNITNAME: 'Rocky Mountain National Park', SEASONAL: 'No', SEASDESC: null})],
+    nps: [line([[-105.68, 40.34], [-105.66, 40.35]], {TRLNAME: 'Bear Lake Trail', TRLCLASS: 'Class 4', TRLUSE: 'Hiker', UNITNAME: 'Rocky Mountain National Park', SEASONAL: 'No', SEASDESC: null}),
+      line([[-105.64, 40.31], [-105.62, 40.30]], {TRLNAME: 'Glacier Gorge Trail', TRLCLASS: 'Class 4', TRLUSE: 'Hiker', UNITNAME: 'Rocky Mountain National Park', SEASONAL: 'No', SEASDESC: null}),
+      line([[-108.49, 37.18], [-108.48, 37.17]], {TRLNAME: 'Petroglyph Point Trail', TRLCLASS: 'Class 3', TRLUSE: 'Hiker', UNITNAME: 'Mesa Verde National Park', SEASONAL: 'Yes', SEASDESC: 'Closed in winter'})],
     tnm: Array.from({length: 20}, (_, i) => i === 7 ? {props: {name: 'Lost Line'}, geometry: null}
       : line([[-105.5 + i * 0.01, 40.2], [-105.49 + i * 0.01, 40.21]], {name: `Trail ${i}`, trailnumber: String(100 + i), hikerpedestrian: 'Y', packsaddle: 'N', bicycle: 'Y',
         motorcycle: 'N', ohvover50inches: 'N', lengthmiles: 1.2, primarytrailmaintainer: 'USFS'})),
@@ -72,7 +74,10 @@ export function layers() {
     L[`wild${lid}`] = [box(at, lid === 33 ? 0.05 : 0.02, {FID: k + 1, ACTIVITYCO: lid === 34 || lid === 40 ? 'EHC' : null})];
     if (lid === 34 || lid === 40) L[`wild${lid}`].push(box([at[0] + 0.1, at[1]], 0.02, {FID: 99, ACTIVITYCO: 'MDHC'}));
   });
+  // the GeoPlatform copy of the Park Service trails: the same trails, numbered its own way
+  L.nps_backup = L.nps.map(f => ({...f}));
   for (const k in L) L[k].forEach((f, i) => { f.id = i + 1; });
+  L.nps_backup.forEach((f, i) => { f.id = 101 + i; });
   return L;
 }
 
@@ -82,6 +87,7 @@ export function urls() {
   for (const A of Object.values(ARCHIVES)) for (const L of A.layers) {
     if (L.parts) for (const P of L.parts) m[P.url] = P.props && P.props.lid ? `wild${P.props.lid}` : `tnm${P.url.split('/').pop()}`;
     else m[L.url] = L.id;
+    if (L.backup) m[L.backup] = `${L.id}_backup`;
   }
   return m;
 }

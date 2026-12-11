@@ -62,7 +62,7 @@ test('first build: seven dated archives, tiles.json and the page', () => {
     assert.ok(!('state' in a) && !('why' in a) && !('seconds' in a), n);
   }
   const count = Object.fromEntries(Object.entries(m1.archives).map(([n, a]) => [n, Object.fromEntries(Object.entries(a.layers).map(([k, v]) => [k, v.count]))]));
-  assert.deepEqual(count, {streams: {flowlines: 5}, temps: {temps: 2}, trails: {usfs: 1, nps: 1, tnm: 19, mvum: 1}, land: {sma: 2},
+  assert.deepEqual(count, {streams: {flowlines: 5}, temps: {temps: 2}, trails: {usfs: 1, nps: 3, tnm: 19, mvum: 1}, land: {sma: 2},
     cpw: {cutthroat: 1, native: 1, cpw_land: 1, regs_streams: 1, regs_lakes: 1, regs_properties: 1, regs_ends: 2}, wildlife: {wildlife: 33}, roads: {highways: 8, roads: 3}});
   assert.deepEqual(m1.archives.land.layers.sma.fields, ['ADMIN_AGENCY_CODE', 'ADMIN_UNIT_NAME']);
   assert.deepEqual(m1.archives.cpw.layers.cutthroat.fields, []);
@@ -231,6 +231,45 @@ test('a failing or shrunken source keeps the archive published last time; the st
   const html = readFileSync(dir('two') + '/index.html', 'utf8');
   assert.match(html, /streams-20261207-1117\.pmtiles/);
   assert.match(html, /cpw-20261214-1117\.pmtiles/);
+});
+
+test('the Park Service trails come from the backup copy when the service fails or shrinks; the archive is kept when both do', async () => {
+  const run2 = (name, opt) => {
+    const svc = arcgis(layers(), opt);
+    return build(name, {fetchFn: both(BASE, svc, site(BASE, dir('one'))), now: DAY(14), only: ['trails']}).then(m => ({m, svc}));
+  };
+  const trailNames = async (d, m) => {
+    const a = open(d, m, 'trails'), names = [];
+    for (const [x, y] of [[-105.67, 40.345], [-105.63, 40.305], [-108.485, 37.175]]) {
+      const t = await tileAtSpot(a, 12, [x, y]);
+      names.push(...((t && t.nps && t.nps.features) || []).map(f => f.properties.TRLNAME));
+    }
+    return [...new Set(names)].sort();
+  };
+  // December 2026: the service lists one of the three trails
+  const short = await run2('backup-short', {only: {nps: [1]}});
+  assert.equal(short.m.status.trails.state, 'built');
+  const nps = short.m.archives.trails.layers.nps;
+  assert.equal(nps.count, 3);
+  assert.equal(nps.backup, '1 features, down from 3 last time');
+  assert.equal(nps.source, ARCHIVES.trails.layers[1].backup);
+  assert.deepEqual(await trailNames(dir('backup-short'), short.m), ['Bear Lake Trail', 'Glacier Gorge Trail', 'Petroglyph Point Trail']);
+  assert.ok(short.svc.log.some(r => r.key === 'nps_backup' && r.ids === '101,102,103'), 'the backup is asked for its own ids');
+  assert.equal(short.m.archives.trails.layers.usfs.backup, undefined);
+  // the service down
+  const down = await run2('backup-down', {fail: {nps: 500}});
+  assert.equal(down.m.status.trails.state, 'built');
+  assert.equal(down.m.archives.trails.layers.nps.backup, 'HTTP 500');
+  // both short: last week's archive stays, and the reason names both
+  const both2 = await run2('backup-both', {only: {nps: [1], nps_backup: [101]}});
+  assert.equal(both2.m.status.trails.state, 'kept');
+  assert.equal(both2.m.status.trails.why, 'nps: 1 features, down from 3 last time; the backup copy: 1 features, down from 3 last time');
+  assert.deepEqual(both2.m.archives.trails, m1.archives.trails);
+  // the service healthy: the backup is never asked
+  const fine = await run2('backup-unused', {});
+  assert.equal(fine.m.archives.trails.layers.nps.backup, undefined);
+  assert.equal(fine.m.archives.trails.layers.nps.source, ARCHIVES.trails.layers[1].url);
+  assert.equal(fine.svc.log.filter(r => r.key === 'nps_backup').length, 0);
 });
 
 test('the streams are rebuilt once 28 days have passed, or when asked for', async () => {

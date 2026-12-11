@@ -39,6 +39,11 @@ so last week's archive was copied over, and its entry keeps its own `built` date
 streams between their 28-day rebuilds); or `missing`
 (failed with nothing to keep, so it's left out of `archives`).
 
+A layer can name a backup copy of its source. The `nps` trails do: the federal GeoPlatform copy, from September 2026, is used when
+the Park Service service fails or shrinks by more than half. In December 2026 that service lost about two thirds of the country's
+trails, Rocky Mountain National Park's among them. A layer built from its backup carries `backup` (why) and `source` (the copy) in
+`tiles.json`, and the run shows a warning.
+
 ## How it runs
 
 `.github/workflows/tiles.yml`, every Monday at 4:17 am Denver time, by hand from the Actions tab, and on pushes that change the build:
