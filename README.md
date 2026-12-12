@@ -60,6 +60,15 @@ trails, Rocky Mountain National Park's among them. A layer built from its backup
    the run if a range comes back wrong (not 206, compressed, or the wrong length) or the archive doesn't read. The run's summary page
    shows what it found. It also pushes an empty commit when the repository has been quiet for 45 days, since GitHub pauses scheduled
    workflows after 60 days without activity.
+4. **r2:** uploads the same files to the Cloudflare R2 bucket `reel-estate-tiles`, which serves them at
+   **https://tiles.topotrout.com/** for the app on topotrout.com: the archives first (cached for a year, since their names never repeat),
+   then `index.html`, then `tiles.json` (not cached), so it never names a file that isn't there yet. It sets the bucket's CORS policy
+   from `r2/cors.json` (GET and HEAD from topotrout.com and www.topotrout.com, the `Range` header allowed, `Content-Range` and the other
+   headers the reader checks exposed), then runs the same check against tiles.topotrout.com from a page on topotrout.com, so the CORS
+   policy is tested too (`check.mjs --from`). It needs the repository secrets `CLOUDFLARE_API_TOKEN` (Workers R2 Storage: Edit) and
+   `CLOUDFLARE_ACCOUNT_ID`, and it runs apart from the Pages deploy, so a Cloudflare problem never holds up the GitHub Pages copy.
+   R2's free tier covers this (10 GB stored; the bucket grows by the archives each rebuild makes, about 0.2 GB a week, so old dated
+   archives should be cleared out now and then).
 
 To rebuild only some archives, run the workflow by hand with, for example, `land,cpw`; the others are copied from the site as they are.
 Naming `streams` there rebuilds the streams even before their 28 days are up.

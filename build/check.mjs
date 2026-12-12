@@ -3,7 +3,10 @@
 // trailhead on the Cache la Poudre, all with the browser's own fetch, and decodes them here. Fails if a range comes back wrong (not 206,
 // compressed, or the wrong length), an archive won't read, its layers differ from tiles.json, or the streams tile there has no stream.
 //
-//   node build/check.mjs [site] [--built <ISO time to wait for>] [--report report.json]
+// With --from, the reads are made from a page on that origin instead of the site's own index.html, so a site on another host (the R2
+// copy on tiles.topotrout.com, read by topotrout.com) is checked through its CORS policy too.
+//
+//   node build/check.mjs [site] [--built <ISO time to wait for>] [--from <origin>] [--report report.json]
 import {chromium} from 'playwright';
 import {writeFileSync, appendFileSync, realpathSync} from 'node:fs';
 import path from 'node:path';
@@ -24,17 +27,17 @@ export const AT = {
 };
 const NAMES = ['gnis_name', 'trail_name', 'TRLNAME', 'name', 'PropName', 'ADMIN_AGENCY_CODE', 'LOC_ID', 's1_93_11', 'lid'];
 
-export async function check({site = SITE, built, browser, log = console.log, waitMs = 5 * 60e3}) {
+export async function check({site = SITE, built, from, browser, log = console.log, waitMs = 5 * 60e3}) {
   const page = await browser.newPage(), sent = [];
   page.on('request', r => { if (/\.pmtiles$/.test(r.url())) r.allHeaders().then(h => sent.push(h)).catch(() => {}); });
-  const res = {site, spot: SPOT, browser: browser.version(), archives: {}, failures: [], warnings: []};
+  const res = {site, from: from || null, spot: SPOT, browser: browser.version(), archives: {}, failures: [], warnings: []};
   const fail = (m) => { res.failures.push(m); log(`FAIL ${m}`); }, warn = m => { res.warnings.push(m); log(`warn ${m}`); };
-  await page.goto(new URL('index.html', site).href, {waitUntil: 'domcontentloaded'});
+  await page.goto(from ? new URL(from).href : new URL('index.html', site).href, {waitUntil: 'domcontentloaded'});
 
   // tiles.json, waiting for this build's if asked
   let m = null;
   for (const t0 = Date.now(); ;) {
-    m = await page.evaluate(async u => { const r = await fetch(u, {cache: 'no-store'}); return r.ok ? r.json() : null; }, `tiles.json?check=${Date.now()}`);
+    m = await page.evaluate(async u => { try { const r = await fetch(u, {cache: 'no-store'}); return r.ok ? r.json() : null; } catch { return null; } }, new URL(`tiles.json?check=${Date.now()}`, site).href);
     if (m && (!built || m.built === built)) break;
     if (Date.now() - t0 > waitMs) { fail(`tiles.json ${m ? `is from ${m.built}, not ${built}` : 'did not load'}`); return res; }
     await new Promise(r => setTimeout(r, 15000));
@@ -112,13 +115,13 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === realpathSync(path.reso
   const site = process.argv[2] && !process.argv[2].startsWith('--') ? process.argv[2] : SITE;
   let browser;
   try { browser = await chromium.launch({channel: 'chrome'}); } catch { browser = await chromium.launch(); }
-  const res = await check({site, built: arg('--built'), browser});
+  const res = await check({site, built: arg('--built'), from: arg('--from'), browser});
   await browser.close();
   console.log(JSON.stringify(res, null, 1));
   if (arg('--report')) writeFileSync(arg('--report'), JSON.stringify(res, null, 1));
   if (process.env.GITHUB_STEP_SUMMARY) {
     const row = ([n, a]) => `| ${n} | ${a.zooms || ''} | ${a.ranges} | ${a.tile || ''} | ${a.tileKB ?? ''} | ${Object.entries(a.layers || {}).map(([k, v]) => `${k} ${v}`).join(', ')} | ${(a.spot || []).join('; ')} |`;
-    appendFileSync(process.env.GITHUB_STEP_SUMMARY, `### Read back in ${res.browser}, tiles built ${res.built || '?'}\n\nAt ${SPOT.name} (${SPOT.lat}, ${SPOT.lon}). ` +
+    appendFileSync(process.env.GITHUB_STEP_SUMMARY, `### ${res.site}${res.from ? `, read from a page on ${res.from}` : ''}: read back in ${res.browser}, tiles built ${res.built || '?'}\n\nAt ${SPOT.name} (${SPOT.lat}, ${SPOT.lon}). ` +
       `Accept-Encoding sent with ranges: ${res.acceptEncoding.join('; ') || '?'}\n\n| Archive | Zooms | Ranges read | Tile | KB | Features in the tile | At the spot |\n|---|---|---|---|---|---|---|\n` +
       Object.entries(res.archives).map(row).join('\n') + `\n\n${res.failures.map(f => `- ❌ ${f}`).join('\n')}\n${res.warnings.map(f => `- ⚠️ ${f}`).join('\n')}\n`);
   }

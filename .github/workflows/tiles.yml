@@ -1,4 +1,6 @@
-# Builds Reel Estate's map tiles every Monday morning, publishes them on this repository's Pages site, then reads them back in Chrome.
+# Builds Reel Estate's map tiles every Monday morning, publishes them on this repository's Pages site and in the Cloudflare R2 bucket
+# reel-estate-tiles (served at tiles.topotrout.com, for topotrout.com), then reads both copies back in Chrome. The R2 upload needs the
+# repository secrets CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID; it's its own job, so a problem there never stops the Pages copy.
 # Run it by hand from the Actions tab (optionally rebuilding only some archives; the rest are copied from the site as they are).
 # A push to main that changes the build or its tests runs it too.
 name: Build map tiles
@@ -117,3 +119,52 @@ jobs:
           else
             echo "last commit $(( age / 86400 )) days ago; nothing to do"
           fi
+
+  # The same files to R2: every archive (their names carry the build time, so a browser never mixes two builds; the ones a partial run
+  # copied are uploaded again unchanged), then index.html, then tiles.json last, so it never names a file that isn't there yet. The
+  # bucket's CORS policy (r2/cors.json) lets pages on topotrout.com read the archives with byte ranges; it's set again on every run.
+  # Wrangler uploads at most 315 MB a file; the streams archive is about 220 MB.
+  r2:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    environment:
+      name: tiles-r2
+      url: https://tiles.topotrout.com/
+    env:
+      BUCKET: reel-estate-tiles
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - uses: actions/download-artifact@v5
+        with:
+          name: github-pages
+          path: _pages
+      - name: Unpack the build
+        run: |
+          mkdir _site && tar -xf _pages/artifact.tar -C _site
+          ls -l _site
+      - name: Install Wrangler and Playwright
+        run: npm install --no-save --no-audit --no-fund wrangler@4 playwright@1.63.0
+      - name: Upload to R2
+        run: |
+          put() { npx wrangler r2 object put "$BUCKET/$1" --file "_site/$1" --remote --content-type "$2" --cache-control "$3"; }
+          for f in _site/*.pmtiles; do
+            n=$(basename "$f")
+            if [ "$(stat -c %s "$f")" -gt $(( 315 * 1000 * 1000 )) ]; then echo "::error title=R2 upload::$n is over Wrangler's 315 MB upload limit"; exit 1; fi
+            put "$n" application/octet-stream 'public, max-age=31536000, immutable'
+          done
+          put index.html 'text/html; charset=utf-8' no-cache
+          put tiles.json application/json no-cache
+      - name: Set the bucket's CORS policy
+        run: npx wrangler r2 bucket cors set "$BUCKET" --file r2/cors.json --force
+      - name: Read the archives back from tiles.topotrout.com, from a page on topotrout.com
+        env:
+          BUILT: ${{ needs.build.outputs.built }}
+        run: |
+          command -v google-chrome > /dev/null || npx playwright install --with-deps chromium
+          node build/check.mjs https://tiles.topotrout.com/ --built "$BUILT" --from https://topotrout.com/
