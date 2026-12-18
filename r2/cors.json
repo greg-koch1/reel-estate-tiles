@@ -2,7 +2,7 @@
   "rules": [
     {
       "allowed": {
-        "origins": ["https://topotrout.com", "https://www.topotrout.com"],
+        "origins": ["https://topotrout.com", "https://www.topotrout.com", "https://dev.topotrout.com"],
         "methods": ["GET", "HEAD"],
         "headers": ["Range"]
       },

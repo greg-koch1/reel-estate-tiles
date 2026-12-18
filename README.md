@@ -63,9 +63,11 @@ trails, Rocky Mountain National Park's among them. A layer built from its backup
 4. **r2:** uploads the same files to the Cloudflare R2 bucket `reel-estate-tiles`, which serves them at
    **https://tiles.topotrout.com/** for the app on topotrout.com: the archives first (cached for a year, since their names never repeat),
    then `index.html`, then `tiles.json` (not cached), so it never names a file that isn't there yet. It sets the bucket's CORS policy
-   from `r2/cors.json` (GET and HEAD from topotrout.com and www.topotrout.com, the `Range` header allowed, `Content-Range` and the other
-   headers the reader checks exposed), then runs the same check against tiles.topotrout.com from a page on topotrout.com, so the CORS
-   policy is tested too (`check.mjs --from`). It needs the repository secrets `CLOUDFLARE_API_TOKEN` (Workers R2 Storage: Edit) and
+   from `r2/cors.json` (GET and HEAD from topotrout.com, www.topotrout.com and dev.topotrout.com, the development copy; the `Range`
+   header allowed, `Content-Range` and the other headers the reader checks exposed), then runs the same check against
+   tiles.topotrout.com from a page on topotrout.com, so the CORS policy is tested too (`check.mjs --from`).
+   A change to `r2/` runs the separate **Tiles CORS policy** workflow (`.github/workflows/cors.yml`) instead of a tiles build: it checks
+   the file (`node --test r2/cors.test.mjs`), sets the policy and reads the archives from a page on topotrout.com and on dev.topotrout.com. It needs the repository secrets `CLOUDFLARE_API_TOKEN` (Workers R2 Storage: Edit) and
    `CLOUDFLARE_ACCOUNT_ID`, and it runs apart from the Pages deploy, so a Cloudflare problem never holds up the GitHub Pages copy.
    R2's free tier covers this (10 GB stored; the bucket grows by the archives each rebuild makes, about 0.2 GB a week, so old dated
    archives should be cleared out now and then).

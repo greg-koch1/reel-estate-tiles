@@ -1,0 +1,47 @@
+# Sets the R2 bucket's CORS policy from r2/cors.json when that file changes, without rebuilding any tiles (the weekly build's r2 job
+# sets the same policy every run), then reads the archives on tiles.topotrout.com from a page on each site that uses them:
+# topotrout.com and dev.topotrout.com, the development copy. Needs the repository secrets CLOUDFLARE_API_TOKEN (Workers R2 Storage:
+# Edit) and CLOUDFLARE_ACCOUNT_ID, like the r2 job in tiles.yml. Run it by hand from the Actions tab to check the policy again.
+name: Tiles CORS policy
+
+on:
+  push:
+    branches: [main]
+    paths: ['r2/**', '.github/workflows/cors.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tiles-cors
+  cancel-in-progress: false
+
+jobs:
+  cors:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment:
+      name: tiles-r2
+      url: https://tiles.topotrout.com/
+    env:
+      BUCKET: reel-estate-tiles
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - name: Check the policy file
+        run: node --test r2/cors.test.mjs
+      - name: Install Wrangler and Playwright
+        run: npm install --no-save --no-audit --no-fund wrangler@4 playwright@1.63.0
+      - name: Set the bucket's CORS policy
+        run: npx wrangler r2 bucket cors set "$BUCKET" --file r2/cors.json --force
+      - name: Read the archives back from a page on each site
+        run: |
+          command -v google-chrome > /dev/null || npx playwright install --with-deps chromium
+          for from in https://topotrout.com/ https://dev.topotrout.com/; do
+            node build/check.mjs https://tiles.topotrout.com/ --from "$from"
+          done
