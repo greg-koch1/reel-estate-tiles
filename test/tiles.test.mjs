@@ -12,7 +12,7 @@ import zlib from 'node:zlib';
 import {execFileSync} from 'node:child_process';
 import {run, ringsToPolygons, squareMeters, trailProps, ARCHIVES, WILD} from '../build/tiles.mjs';
 import {Archive, fileReader, decodeTile, tileAt, distance, covers, zxyToTileId, tileIdToZxy} from '../build/pmtiles-read.mjs';
-import {layers, usgsTrail, arcgis, site, both, SPOT} from './fixtures.mjs';
+import {layers, usgsTrail, mvumRoad, arcgis, site, both, SPOT} from './fixtures.mjs';
 
 const TC = process.env.TIPPECANOE || 'tippecanoe';
 const BASE = 'https://tiles.test/reel-estate-tiles/';
@@ -147,11 +147,44 @@ test('trails: four layers with the fields the app reads', async () => {
   assert.equal(near(t.usfs, 14)[0].f.properties.trail_name, 'BIG SOUTH');
   const road = t.mvum.features[0].properties;
   assert.equal(road.operationalmaintlevel, '3 - SUITABLE FOR PASSENGER CARS');
-  assert.equal(road.passengervehicle_datesopen, '07/01-11/15');
+  assert.equal(road.passengervehicle_datesopen, '07/01-11/30');
   assert.ok(!('atv' in road), 'empty fields are left out');
   const tnm = svc1.log.find(r => r.key === 'tnm' && r.ids);
   assert.equal(tnm.outFields, 'name,trailnumber');
   assert.deepEqual(m1.archives.trails.layers.tnm.fields, ['name', 'trailnumber']);
+});
+
+test('forest roads: the old copy of a district is left out, and the fields for the class and the card are in', async () => {
+  const asked = svc1.log.filter(r => r.key === 'mvum' && r.idsOnly);
+  assert.ok(asked.length && asked.every(r => r.where === "securityid IS NULL OR securityid <> 'clrd'"), JSON.stringify(asked.map(r => r.where)));
+  // three records of Long Draw Road lie here; only the current one is in the tile
+  const roads = (await tileAtSpot(open(dir('one'), m1, 'trails'), 14)).mvum.features.map(f => f.properties);
+  assert.deepEqual(roads.map(p => [p.id, p.securityid, p.passengervehicle_datesopen]), [['156.0', '0210', '07/01-11/30']]);
+  assert.deepEqual([roads[0].sbs_symbol_name, roads[0].districtname, roads[0].forestname],
+    ['Gravel Road, Suitable for Passenger Car', 'Canyon Lakes Ranger District', 'Arapaho and Roosevelt National Forests']);
+  assert.equal(m1.archives.trails.layers.mvum.twice, undefined, 'nothing to warn about');
+});
+
+test('forest roads: a road drawn over itself with different dates is a warning, and the build goes on', async () => {
+  const at = (x, y) => [SPOT[0] + x / 1000, SPOT[1] + y / 1000], data = layers();
+  const add = (coords, p) => data.mvum.push({id: 100 + data.mvum.length, props: mvumRoad(p), geometry: {type: 'LineString', coordinates: coords}});
+  const winter = {passengervehicle_datesopen: '12/01-06/15'};
+  // an old copy under another mark, drawn the other way round and a few meters off: road 300
+  add([at(20, 0), at(30, 0)], {id: '300.0', securityid: '0210'});
+  add([at(30, 0.05), at(20, 0.05)], {id: '300.0', securityid: 'old', ...winter});
+  // no warning: a copy with the same dates (301), stretches that only meet (302), another district's road of the same number (303),
+  // one with no number, and a 30 m end lying on the longer stretch it finishes (304)
+  add([at(20, 25), at(30, 25)], {id: '304'}); add([at(30, 25), at(29.65, 25)], {id: '304', ...winter});
+  add([at(20, 5), at(30, 5)], {id: '301'}); add([at(20, 5), at(30, 5)], {id: '301'});
+  add([at(20, 10), at(30, 10)], {id: '302'}); add([at(30, 10), at(40, 10)], {id: '302', ...winter});
+  add([at(20, 15), at(30, 15)], {id: '303'}); add([at(20, 15), at(30, 15)], {id: '303', districtname: 'Sulphur Ranger District', ...winter});
+  add([at(20, 20), at(30, 20)], {id: null}); add([at(20, 20), at(30, 20)], {id: null, ...winter});
+  const lines = [], m = await build('twice', {fetchFn: both(BASE, arcgis(data), site(BASE, null)), now: DAY(7), only: ['trails'], log: l => lines.push(l)});
+  assert.equal(m.status.trails.state, 'built');
+  assert.equal(m.archives.trails.layers.mvum.twice, 1);
+  const told = lines.filter(l => /WARNING/.test(l));
+  assert.equal(told.length, 1);
+  assert.match(told[0], /1 road drawn twice with different dates.*Arapaho and Roosevelt National Forests, Canyon Lakes Ranger District: 1 \(300\.0\)/);
 });
 
 test('trails: USGS names cleaned, whole values only', () => {
