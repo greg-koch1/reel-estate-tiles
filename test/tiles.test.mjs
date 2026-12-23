@@ -10,9 +10,9 @@ import path from 'node:path';
 import http from 'node:http';
 import zlib from 'node:zlib';
 import {execFileSync} from 'node:child_process';
-import {run, ringsToPolygons, squareMeters, ARCHIVES, WILD} from '../build/tiles.mjs';
+import {run, ringsToPolygons, squareMeters, trailProps, ARCHIVES, WILD} from '../build/tiles.mjs';
 import {Archive, fileReader, decodeTile, tileAt, distance, covers, zxyToTileId, tileIdToZxy} from '../build/pmtiles-read.mjs';
-import {layers, arcgis, site, both, SPOT} from './fixtures.mjs';
+import {layers, usgsTrail, arcgis, site, both, SPOT} from './fixtures.mjs';
 
 const TC = process.env.TIPPECANOE || 'tippecanoe';
 const BASE = 'https://tiles.test/reel-estate-tiles/';
@@ -141,14 +141,56 @@ test('temperatures: only modeled segments', async () => {
 
 test('trails: four layers with the fields the app reads', async () => {
   const t = await tileAtSpot(open(dir('one'), m1, 'trails'), 14);
+  // the spot has a second copy of the Forest Service trail, one of a Park Service trail and two snow routes in the sources, all left out
   assert.deepEqual(Object.keys(t).sort(), ['mvum', 'usfs']);
+  assert.deepEqual(t.usfs.features.map(f => f.properties.trail_name), ['BIG SOUTH']);
   assert.equal(near(t.usfs, 14)[0].f.properties.trail_name, 'BIG SOUTH');
   const road = t.mvum.features[0].properties;
   assert.equal(road.operationalmaintlevel, '3 - SUITABLE FOR PASSENGER CARS');
   assert.equal(road.passengervehicle_datesopen, '07/01-11/15');
   assert.ok(!('atv' in road), 'empty fields are left out');
   const tnm = svc1.log.find(r => r.key === 'tnm' && r.ids);
-  assert.equal(tnm.outFields, ARCHIVES.trails.layers[2].fields);
+  assert.equal(tnm.outFields, 'name,trailnumber');
+  assert.deepEqual(m1.archives.trails.layers.tnm.fields, ['name', 'trailnumber']);
+});
+
+test('trails: USGS names cleaned, whole values only', () => {
+  const name = v => trailProps({name: v}).name;
+  for (const v of [null, undefined, '', '  ', 'Unknown', 'UNKNOWN', 'Unnamed', ' no  name ', 'No Name']) assert.equal(name(v), undefined, String(v));
+  for (const v of ['No Name Ridge', 'Unnamed Creek Trail', 'No Name Trail', 'BLM T6172A', '037A', '18 Road']) assert.equal(name(v), v);
+  assert.equal(name('030'), '#030');
+  assert.equal(name(' Poudre  River Trail '), 'Poudre River Trail');
+  assert.deepEqual(trailProps({name: 'Unknown', trailnumber: ' 8390L ', bicycle: 'Y'}), {trailnumber: '8390L'});
+  assert.deepEqual(trailProps({name: null, trailnumber: null}), {}, 'kept, to draw without a label');
+});
+
+test('trails: the short pieces USGS cuts a trail into are joined, and an unnamed trail is kept', async () => {
+  const at = (x, y) => [SPOT[0] + x / 1000, SPOT[1] + y / 1000], data = layers();
+  const add = (coords, p) => data.tnm.push({id: 100 + data.tnm.length, props: usgsTrail(p), geometry: {type: 'LineString', coordinates: coords}});
+  // four pieces end to end, the third stored backwards, with lengths and uses of their own; then one of the same name that doesn't touch them
+  [[0, 1], [1, 2], [3, 2], [3, 4]].forEach(([a, b], i) => add([at(a, 1), at(b, 1)], {name: 'Poudre River Trail', lengthmiles: i, bicycle: i % 2 ? 'Y' : 'N', sourceoriginator: 'Colorado Parks and Wildlife'}));
+  add([at(0, 3), at(2, 3)], {name: 'Poudre River Trail'});
+  // it meets a trail with another name, a numbered one and one without a name
+  add([at(4, 1), at(4, 2)], {name: '030'});
+  add([at(4, 1), at(4, 0)], {name: 'Unknown'});
+  const m = await build('joined', {fetchFn: both(BASE, arcgis(data), site(BASE, null)), now: DAY(7), only: ['trails']}), L = m.archives.trails.layers.tnm;
+  // the count stays the source's, so the next build's half-size check compares like with like
+  assert.deepEqual([L.count, L.lines], [26, 23]);
+  const t = (await tileAtSpot(open(dir('joined'), m, 'trails'), 12)).tnm;
+  assert.deepEqual(t.features.map(f => ({...f.properties})).sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b))), [{name: '#030'}, {name: 'Poudre River Trail'}, {name: 'Poudre River Trail'}, {}]);
+  const wide = f => { const x = f.parts.flat().map(p => p[0]); return Math.max(...x) - Math.min(...x); };
+  const [long, short] = t.features.filter(f => f.properties.name === 'Poudre River Trail').map(wide).sort((a, b) => b - a);
+  assert.ok(Math.abs(long / short - 2) < 0.05, `${long} and ${short}: four pieces of 1 against one of 2`);
+});
+
+test('trails: leaving out the second copies does not look like a source that shrank by half', async () => {
+  // about the real sizes' ratio: 81,917 USGS trails in last week's archive, 60,435 with the filter
+  const prev = path.join(dir('one'), 'tiles.json'), old = JSON.parse(readFileSync(prev, 'utf8'));
+  old.archives.trails.layers.tnm.count = 26;
+  const fetchFn = both(BASE, arcgis(layers()), async u => (/tiles\.json/.test(u) ? Response.json(old) : site(BASE, dir('one'))(u)));
+  const m = await build('fewer', {fetchFn, now: DAY(14), only: ['trails']});
+  assert.equal(m.status.trails.state, 'built');
+  assert.equal(m.archives.trails.layers.tnm.count, 19);
 });
 
 test('land: the agency under the spot, holes respected, one feature per request', async () => {

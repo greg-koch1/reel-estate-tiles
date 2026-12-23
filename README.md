@@ -14,7 +14,7 @@ tiles hourly. This site changes once a week and is on the same `greg-koch1.githu
 |---|---|---|---|
 | `streams` | `flowlines`: every NHDPlus HR flowline (gnis_name, fcode, slope, qama, streamorde). Small unnamed ones (order 1–2) start at zoom 13 | 9–14 | USGS NHDPlus HR |
 | `temps` | `temps`: modeled August stream temperature (s1_93_11, gnis_name) | 8–13 | USFS NorWeST |
-| `trails` | `usfs`, `nps`, `tnm` trails and `mvum` forest roads, with the fields the app reads | 9–14 | USFS, NPS, USGS |
+| `trails` | `usfs`, `nps` and `tnm` trails and `mvum` forest roads, with the fields the app reads. Winter-only routes are left out of `usfs` and `tnm`; `tnm` has only the trails the other two don't (BLM, state, local), with `name` and `trailnumber`, segments joined end to end | 9–14 | USFS, NPS, USGS |
 | `land` | `sma`: surface management agency (ADMIN_AGENCY_CODE, ADMIN_UNIT_NAME), simplified to about 2 m | 5–13 | BLM |
 | `fedland` | `fedland`: federal units by name for the app's spot card (FeatClass, Mang_Name, Des_Tp, Unit_Nm, as PAD-US writes them), simplified to about 2 m. For looking up a point, not for drawing: units overlap, and every one is whole in every tile it touches | 13 | USGS PAD-US |
 | `cpw` | `cutthroat` and `native` habitat, `regs_streams`, `regs_lakes`, `regs_properties`, `regs_ends`, `cpw_land` (PropName, PropType, CPW_URL) | 6–14 (habitat and regulations from 7) | CPW |
@@ -49,6 +49,12 @@ finished archive. (PAD-US has a few slivers of zero acres along its units' edges
 tiles, as `slivers`.) If any of that fails, the published
 archive is kept; with none to keep, the whole build fails and nothing is published. Its query is `PADUS_SPOT` in `build/tiles.mjs`, the
 same as `RD.PADUS_SPOT` in the app's page: change them together.
+
+USGS's National Digital Trails also hold copies of the Forest Service's and Park Service's trails, so the `tnm` layer asks only for the
+records other agencies sent in (`sourceoriginator`), and each trail is in the archive once. (`primarytrailmaintainer` would be the wrong
+field: it also drops 32 miles of the Continental Divide Trail.) USGS cuts trails into pieces too short to hold a label, so pieces with the
+same name and number are joined; `lines` in `tiles.json` is how many are left, and `count` stays the number of records at the source. A name that is only
+"Unknown", "Unnamed" or "No name" is dropped, and one that is only digits is written as a number ("#030"). A trail without a name stays.
 
 A layer can name a backup copy of its source. The `nps` trails do: the federal GeoPlatform copy, from September 2026, is used when
 the Park Service service fails or shrinks by more than half. In December 2026 that service lost about two thirds of the country's
