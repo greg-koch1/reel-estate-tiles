@@ -2,7 +2,7 @@
 // layer around Big South trailhead (40.62808, -105.80445) plus a few far away, with the fields the real services return.
 import {readFileSync, existsSync} from 'node:fs';
 import path from 'node:path';
-import {ARCHIVES, WILD, PADUS_SPOT} from '../build/tiles.mjs';
+import {ARCHIVES, WILD, PADUS_SPOT, MVUMWHERE} from '../build/tiles.mjs';
 
 export const SPOT = [-105.80445, 40.62808];
 const box = ([x, y], r, props) => ({props, geometry: {type: 'Polygon', coordinates: [[[x - r, y - r], [x + r, y - r], [x + r, y + r], [x - r, y + r], [x - r, y - r]]]}});
@@ -15,6 +15,13 @@ const road = p => ({permanent_identifier: '{ABC}', interstate: null, us_route: n
 // a trail as USGS's transportation service stores it. Who maintains it isn't who sent it in: the build must go by the second
 export const usgsTrail = p => ({name: null, trailnumber: null, trailtype: 'Terra Trail', hikerpedestrian: 'Y', packsaddle: 'N', bicycle: 'Y', motorcycle: 'N', ohvover50inches: 'N', lengthmiles: 1.2,
   primarytrailmaintainer: 'USFS', sourceoriginator: 'Bureau of Land Management', ...p});
+
+// a road as the Forest Service's Motor Vehicle Use Map service stores it
+const LONGDRAW = [[-105.805, 40.627], [-105.81, 40.63]];
+export const mvumRoad = p => ({name: 'LONG DRAW', id: '156.0', symbol: '4', mvum_symbol_name: 'Roads open to highway legal vehicles only, Seasonal', seasonal: 'seasonal',
+  passengervehicle: 'open', passengervehicle_datesopen: '07/01-11/30', highclearancevehicle: 'open', highclearancevehicle_datesopen: '07/01-11/30', atv: null, atv_datesopen: null,
+  motorcycle: null, motorcycle_datesopen: null, operationalmaintlevel: '3 - SUITABLE FOR PASSENGER CARS', surfacetype: 'AGG - CRUSHED AGGREGATE OR GRAVEL',
+  sbs_symbol_name: 'Gravel Road, Suitable for Passenger Car', districtname: 'Canyon Lakes Ranger District', forestname: 'Arapaho and Roosevelt National Forests', securityid: '0210', ...p});
 
 // features per layer id (url's last part identifies the layer); props as the service stores them
 export function layers() {
@@ -44,9 +51,8 @@ export function layers() {
       line([[-105.8046, 40.6281], [-105.81, 40.62]], usgsTrail({name: 'Big South', trailnumber: '944', sourceoriginator: 'U.S. Forest Service'})),
       line([[-105.8046, 40.6282], [-105.81, 40.63]], usgsTrail({name: 'Bear Lake Trail', sourceoriginator: 'National Park Service'})),
       line([[-105.8046, 40.6283], [-105.80, 40.63]], usgsTrail({name: 'Cameron Pass Ski Trail', trailtype: 'Snow Trail', sourceoriginator: 'Colorado Parks and Wildlife'}))],
-    mvum: [line([[-105.805, 40.627], [-105.81, 40.63]], {name: 'LONG DRAW', id: '156', symbol: '11', mvum_symbol_name: 'Road, Highway Legal Vehicles Only', seasonal: 'seasonal',
-      passengervehicle: 'open', passengervehicle_datesopen: '07/01-11/15', highclearancevehicle: null, highclearancevehicle_datesopen: null, atv: null, atv_datesopen: null,
-      motorcycle: null, motorcycle_datesopen: null, operationalmaintlevel: '3 - SUITABLE FOR PASSENGER CARS', surfacetype: 'AGG - CRUSHED AGGREGATE OR GRAVEL'})],
+    // Long Draw Road, and the old copy of it the Forest Service's service held in December 2026, open all year and there twice
+    mvum: [line(LONGDRAW, mvumRoad({})), ...[1, 2].map(() => line(LONGDRAW, mvumRoad({securityid: 'clrd', passengervehicle_datesopen: '01/01-12/31', highclearancevehicle_datesopen: '01/01-12/31'})))],
     sma: [
       // national forest around the spot, with a hole (an inholding) to the north-east
       {props: {ADMIN_AGENCY_CODE: 'USFS', ADMIN_UNIT_NAME: 'Canyon Lakes Ranger District'}, geometry: {type: 'Polygon', coordinates: [
@@ -117,6 +123,8 @@ const WHERE = {
   [PADUS_SPOT]: () => true,
   '1=1': () => true,
   's1_93_11 > -50': p => p.s1_93_11 > -50,
+  // SQL's <> is never true of an empty value, which is why the filter names it
+  [MVUMWHERE]: p => p.securityid == null || p.securityid !== 'clrd',
   "trail_type='TERRA'": p => p.trail_type === 'TERRA',
   "sourceoriginator NOT IN ('U.S. Forest Service','National Park Service') AND trailtype <> 'Snow Trail'": p => !['U.S. Forest Service', 'National Park Service'].includes(p.sourceoriginator) && p.trailtype !== 'Snow Trail',
   "ACTIVITYCO IS NULL OR ACTIVITYCO NOT LIKE 'MD%'": p => p.ACTIVITYCO == null || !String(p.ACTIVITYCO).startsWith('MD')

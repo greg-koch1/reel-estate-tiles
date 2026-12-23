@@ -56,6 +56,13 @@ field: it also drops 32 miles of the Continental Divide Trail.) USGS cuts trails
 same name and number are joined; `lines` in `tiles.json` is how many are left, and `count` stays the number of records at the source. A name that is only
 "Unknown", "Unnamed" or "No name" is dropped, and one that is only digits is written as a number ("#030"). A trail without a name stays.
 
+The Forest Service's Motor Vehicle Use Map service can hold an old copy of a district's roads next to the current one. In December 2026 it
+held Canyon Lakes Ranger District's (829 records over Colorado, marked `clrd` in `securityid`), with other open dates, so the `mvum` layer
+leaves those out (`MVUMWHERE` in `build/tiles.mjs`, the same as `RD.MVUMWHERE` in the app's page: change them together). Rogue River-Siskiyou
+(Oregon) and Prescott (Arizona) have repeated records too. To notice the next one, the build looks for a road number drawn over itself in one
+ranger district with different dates: the run shows a warning with the districts and numbers, `twice` in `tiles.json` is how many roads, and
+the archive is still published.
+
 A layer can name a backup copy of its source. The `nps` trails do: the federal GeoPlatform copy, from September 2026, is used when
 the Park Service service fails or shrinks by more than half. In December 2026 that service lost about two thirds of the country's
 trails, Rocky Mountain National Park's among them. A layer built from its backup carries `backup` (why) and `source` (the copy) in

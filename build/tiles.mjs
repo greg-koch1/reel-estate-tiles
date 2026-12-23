@@ -32,7 +32,12 @@ const FA = 'https://ndismaps.nrel.colostate.edu/arcgis/rest/services/FishingAtla
 const TNM = 'https://carto.nationalmap.gov/arcgis/rest/services/transportation/MapServer';
 const ROADF = 'name,interstate,us_route,state_route,interstate_a,us_route_a,state_route_a,federal_lands_route';
 const MVUM = 'name,id,symbol,mvum_symbol_name,seasonal,passengervehicle,passengervehicle_datesopen,highclearancevehicle,highclearancevehicle_datesopen,' +
-  'atv,atv_datesopen,motorcycle,motorcycle_datesopen,operationalmaintlevel,surfacetype';
+  'atv,atv_datesopen,motorcycle,motorcycle_datesopen,operationalmaintlevel,surfacetype,sbs_symbol_name,districtname,forestname,securityid';
+// The roads without the old set. In December 2026 the Forest Service's service also held an earlier copy of Canyon Lakes Ranger District's roads
+// (829 records over Colorado, some of them twice), marked 'clrd' where every other record has its region and forest number, with other open
+// dates: Long Draw Road open all year, under a current record that closes it in winter. The same filter is RD.MVUMWHERE in the app's page: change
+// them together
+export const MVUMWHERE = "securityid IS NULL OR securityid <> 'clrd'";
 // the app's 33 CPW wildlife layers; elk highway crossings (34) and migration corridors (40) also hold mule deer features the app leaves out
 export const WILD = [80, 81, 82, 83, 84, 85, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 19, 20, 21, 22, 93, 94, 95, 199, 200, 201, 202, 203, 147, 148, 160];
 const NO_DEER = "ACTIVITYCO IS NULL OR ACTIVITYCO NOT LIKE 'MD%'";
@@ -86,7 +91,8 @@ export const PADUS_SPOT = "(State_Nm='CO' AND ((FeatClass='Fee' AND ((Mang_Name=
 // Each archive: zooms, tippecanoe settings and layers. A layer: url (or parts, each with a url, where and extra properties), the fields
 // the app reads (in their original case), simplification in degrees (off; 0.00001 is about 1 m), where, a grid in degrees for listing
 // ids cell by cell, a per-feature minimum zoom (number, or function of the properties), batch size and request time limit (ms), map
-// (a function from a feature's properties to the ones kept, or null to leave it out), merge (join lines end to end; see mergeLines) and
+// (a function from a feature's properties to the ones kept, or null to leave it out), merge (join lines end to end; see mergeLines), twice
+// (warn when a road is drawn over itself with different dates; see roadsTwice) and
 // backup (a copy of the same layer, used when the source fails or comes back with under half of last time's features) and exact (polygons
 // only: as many records as the source counts, or the layer fails; holes read from Esri's rings; and every one found again in the finished
 // archive, but for slivers under SLIVER square meters, which PAD-US has a few of along its units' edges; its batches go one
@@ -114,7 +120,7 @@ export const ARCHIVES = {
       // by who sent them in, not by primarytrailmaintainer, which would also drop 32 miles of the Continental Divide Trail
       {id: 'tnm', url: `${TNM}/37`, where: "sourceoriginator NOT IN ('U.S. Forest Service','National Park Service') AND trailtype <> 'Snow Trail'", off: 0.00001,
         fields: 'name,trailnumber', map: trailProps, merge: true},
-      {id: 'mvum', url: `${FS}/EDW_MVUM_01/MapServer/1`, fields: MVUM, off: 0.00001}]},
+      {id: 'mvum', url: `${FS}/EDW_MVUM_01/MapServer/1`, where: MVUMWHERE, fields: MVUM, off: 0.00001, twice: true}]},
   land: {z: [5, 13], opts: AREAS, title: 'BLM land status', attribution: 'Bureau of Land Management (boundaries simplified to about 2 m)',
     about: 'Surface management agency and unit (federal and state land; private land is left out). Neither legal documents nor land surveys.', layers: [
       // 39 statewide multipolygons, so one per request with a long time limit
@@ -367,6 +373,17 @@ export async function run(opt) {
           warnings.push([`${name}/${L.id} from its backup`, `the source: ${e.message}`]);
         }
         files.push([L.id, file]);
+        if (L.twice) {
+          const roads = await roadsTwice(file);
+          if (roads.length) {
+            layers[L.id].twice = roads.length;
+            const by = new Map();
+            for (const r of roads) (by.get(r.district) || by.set(r.district, []).get(r.district)).push(r.id);
+            const what = [...by].map(([d, ids]) => `${d}: ${ids.length} (${ids.slice(0, 5).join(', ')}${ids.length > 5 ? ', …' : ''})`).join('; ');
+            warnings.push([`${name}/${L.id}: ${roads.length} ${roads.length === 1 ? 'road' : 'roads'} drawn twice with different dates`, `the source may hold an old copy of a district's roads again. ${what}`]);
+            log(`WARNING: ${warnings.at(-1).join(': ')}`);
+          }
+        }
         if (L.merge) layers[L.id].lines = await mergeLines(file);
         log(`${name}/${L.id}: ${layers[L.id].count} features`);
       }
@@ -527,6 +544,40 @@ export function chainLines(lines) {
     out.push(cur);
   }
   return out;
+}
+
+// Roads the source holds twice with different dates: two records of one road number in one ranger district, at least TWICE meters of each lying
+// along the other (within 12 m), that don't open to the same vehicles on the same days. That is what an old copy of a district's roads left in the
+// service looks like (see MVUMWHERE); one road's separate stretches only meet end to end. Reads the line-delimited file; returns [{district, id}].
+const TWICE = 50;
+export async function roadsTwice(file) {
+  const groups = new Map(), text = v => String(v == null ? '' : v).trim();
+  for await (const s of readline.createInterface({input: createReadStream(file), crlfDelay: Infinity})) {
+    if (!s) continue;
+    const {properties: p, geometry: g} = JSON.parse(s), id = text(p.id);
+    const lines = g.type === 'LineString' ? [g.coordinates] : g.type === 'MultiLineString' ? g.coordinates : [];
+    if (!id || !lines.length) continue;
+    const district = [text(p.forestname), text(p.districtname)].filter(Boolean).join(', ') || 'no district', key = JSON.stringify([district, id]);
+    const dates = JSON.stringify(['passengervehicle', 'highclearancevehicle', 'atv', 'motorcycle'].map(v => [text(p[v]), text(p[`${v}_datesopen`])]));
+    (groups.get(key) || groups.set(key, {district, id, roads: []}).get(key)).roads.push({dates, lines});
+  }
+  return [...groups.values()].filter(({roads}) => roads.some((a, i) => roads.slice(i + 1).some(b => a.dates !== b.dates && Math.min(metersAlong(a.lines, b.lines), metersAlong(b.lines, a.lines)) >= TWICE)))
+    .map(({district, id}) => ({district, id}));
+}
+// how many meters of the first lines lie within 12 m of the second, measured every 20 m or so
+function metersAlong(A, B) {
+  const kx = 111320 * Math.cos(A[0][0][1] * Math.PI / 180), ky = 111320;
+  const sides = lines => lines.flatMap(c => c.slice(1).map((p, i) => [c[i][0] * kx, c[i][1] * ky, p[0] * kx, p[1] * ky])), other = sides(B);
+  const near = (x, y) => other.some(([x0, y0, x1, y1]) => {
+    const dx = x1 - x0, dy = y1 - y0, n = dx * dx + dy * dy, t = n ? Math.max(0, Math.min(1, ((x - x0) * dx + (y - y0) * dy) / n)) : 0;
+    return Math.hypot(x - x0 - t * dx, y - y0 - t * dy) < 12;
+  });
+  let m = 0;
+  for (const [x0, y0, x1, y1] of sides(A)) {
+    const len = Math.hypot(x1 - x0, y1 - y0), n = Math.max(1, Math.ceil(len / 20));
+    for (let i = 0; i < n; i++) if (near(x0 + (x1 - x0) * (i + 0.5) / n, y0 + (y1 - y0) * (i + 0.5) / n)) m += len / n;
+  }
+  return m;
 }
 
 // the page at the site's address: what each archive holds, where it comes from, and the terms
