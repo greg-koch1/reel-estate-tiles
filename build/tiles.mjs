@@ -1,13 +1,15 @@
 // Builds Reel Estate's static map tiles: PMTiles archives of Colorado's streams, stream temperatures, trails and forest roads, BLM land
-// status, CPW waters and properties, and CPW wildlife, from the agencies' map services, for https://greg-koch1.github.io/Reel-Estate/.
+// status, federal land names, CPW waters and properties, and CPW wildlife, from the agencies' map services,
+// for https://greg-koch1.github.io/Reel-Estate/.
 //
 //   node build/tiles.mjs [--out _site] [--site <published tiles site>] [--only streams,land,...]
 //
 // Each layer is downloaded by object id in batches (big layers are listed one grid cell at a time, since one listing of a million streams
 // times out) and written as line-delimited GeoJSON; tippecanoe then makes each archive, named with the build time so a browser never
 // mixes two builds. If a layer fails, comes back empty or shrinks by more than half since last time, the archive published last time is
-// copied from the site and kept. The streams are rebuilt every 28 days and copied in between. --only rebuilds just the named archives
-// (even the streams) and copies the rest. Writes tiles.json (what the app reads) and index.html (for people).
+// copied from the site and kept. The streams, road names and federal land names are rebuilt every 28 days and copied in between.
+// --only rebuilds just the named archives (even the streams) and copies the rest. Writes tiles.json (what the app reads) and index.html
+// (for people).
 import {createWriteStream, createReadStream, mkdirSync, mkdtempSync, openSync, writeSync, closeSync, writeFileSync, appendFileSync, statSync, rmSync, renameSync, realpathSync} from 'node:fs';
 import readline from 'node:readline';
 import os from 'node:os';
@@ -17,7 +19,7 @@ import {execFile} from 'node:child_process';
 import {promisify} from 'node:util';
 import {Readable} from 'node:stream';
 import {pipeline} from 'node:stream/promises';
-import {fileHeader} from './pmtiles-read.mjs';
+import {fileHeader, fileReader, decodeTile, Archive} from './pmtiles-read.mjs';
 
 export const SITE = 'https://greg-koch1.github.io/reel-estate-tiles/';
 export const V = 1;
@@ -38,6 +40,9 @@ const CPW_NOTE = 'These maps are a product and property of Colorado Parks and Wi
 // tippecanoe settings measured in the scoping runs: lines drop the densest features where a tile is too full, areas merge them and
 // keep shared borders; both add zooms rather than drop anything at the deepest zoom
 const LINES = ['--drop-densest-as-needed', '--extend-zooms-if-still-dropping'];
+// for looking up what is at a point, not for drawing: every feature whole in every tile it touches, however full the tile, with nothing
+// dropped, merged, thinned or simplified again. Cut to Colorado's box, since a field office can reach far into the next state
+const POINTS = ['--no-tile-size-limit', '--no-feature-limit', '--no-tiny-polygon-reduction', '--no-line-simplification', `--clip-bounding-box=${BBOX.join()}`];
 const AREAS = ['--coalesce-densest-as-needed', '--detect-shared-borders', '--extend-zooms-if-still-dropping'];
 
 // Road labels for the app: the route number and shield kind (interstate, US or state highway; a business route gets no shield), the
@@ -59,11 +64,23 @@ export function roadProps(p) {
   return o.ref || o.n || o.fs ? o : null;
 }
 
+// The federal units the app's spot card can name: the same question as RD.PADUS_SPOT in the app's page (keep the two in step). They are
+// the national parks, forests, grasslands and refuges, wilderness and study areas, conservation areas, monuments, recreation areas and wild
+// and scenic rivers search finds, plus BLM field offices (PUB), fish hatcheries (FOTH) and military bases (MIL)
+export const PADUS_SPOT = "(State_Nm='CO' AND ((FeatClass='Fee' AND ((Mang_Name='NPS' AND Des_Tp IN ('NP','NM','HCA','NCA','NRA')) OR (Mang_Name='USFS' AND Des_Tp IN ('NF','NG')) OR (Mang_Name='FWS' AND Des_Tp='NWR')))" +
+  " OR (FeatClass='Designation' AND (Des_Tp='WA' OR (Mang_Name='BLM' AND Des_Tp IN ('WSA','NCA')) OR (Mang_Name IN ('BLM','USFS') AND Des_Tp='NM') OR (Mang_Name='USFS' AND Des_Tp='NRA')" +
+  " OR (Des_Tp='WSR' AND Loc_Ds NOT LIKE 'Suitable%' AND Loc_Ds NOT LIKE 'Eligible%')))))" +
+  " OR (FeatClass='Fee' AND ((Mang_Name='BLM' AND Des_Tp='PUB') OR (Mang_Name='FWS' AND Des_Tp='FOTH'))) OR (FeatClass='Proclamation' AND Mang_Name='DOD' AND Des_Tp='MIL')";
+
 // Each archive: zooms, tippecanoe settings and layers. A layer: url (or parts, each with a url, where and extra properties), the fields
 // the app reads (in their original case), simplification in degrees (off; 0.00001 is about 1 m), where, a grid in degrees for listing
 // ids cell by cell, a per-feature minimum zoom (number, or function of the properties), batch size and request time limit (ms), map
 // (a function from a feature's properties to the ones kept, or null to leave it out), merge (join lines end to end; see mergeLines) and
-// backup (a copy of the same layer, used when the source fails or comes back with under half of last time's features).
+// backup (a copy of the same layer, used when the source fails or comes back with under half of last time's features) and exact (polygons
+// only: as many records as the source counts, or the layer fails; holes read from Esri's rings; and every one found again in the finished
+// archive, but for slivers under SLIVER square meters, which PAD-US has a few of along its units' edges; its batches go one
+// at a time). everyDays: rebuilt less often than weekly. need: when it was asked for or is published now, and there is nothing to publish
+// for it, new or kept, the whole build fails.
 export const ARCHIVES = {
   // NHDPlus HR is static (USGS refreshed it in October 2022) and its service struggles with the million-feature download, so the
   // streams are rebuilt every 28 days and copied from the site in between
@@ -89,6 +106,12 @@ export const ARCHIVES = {
       // 39 statewide multipolygons, so one per request with a long time limit
       {id: 'sma', url: 'https://gis.blm.gov/arcgis/rest/services/lands/BLM_Natl_SMA_Cached_without_PriUnk/MapServer/1', fields: 'ADMIN_AGENCY_CODE,ADMIN_UNIT_NAME',
         off: 0.00002, batch: 1, ms: 600000}]},
+  // one zoom, read a point at a time by the app's spot card. PAD-US changes about once a year and its service is often over its limit
+  fedland: {z: [13, 13], opts: POINTS, title: 'Federal land names', everyDays: 28, need: true,
+    attribution: 'U.S. Geological Survey (USGS) Gap Analysis Project (GAP), 2025, Protected Areas Database of the United States (PAD-US) 4.1: U.S. Geological Survey data release, https://doi.org/10.5066/P96WBCHS (boundaries simplified to about 2 m)',
+    about: 'National forests, parks, refuges, wilderness and other federal units, BLM field offices and military bases by name, for looking up what is at a point. Units overlap.', layers: [
+      {id: 'fedland', url: 'https://services.arcgis.com/v01gqwM5QqNysAAi/ArcGIS/rest/services/Manager_Name_PADUS/FeatureServer/0', where: PADUS_SPOT, fields: 'FeatClass,Mang_Name,Des_Tp,Unit_Nm',
+        off: 0.00002, batch: 5, exact: true}]},
   cpw: {z: [6, 14], opts: AREAS, title: 'CPW waters and properties', attribution: 'Colorado Parks and Wildlife', note: CPW_NOTE,
     about: 'Cutthroat and native species habitat, special fishing regulations (stretches, lakes, properties and end points) and CPW public access properties.', layers: [
       {id: 'cutthroat', url: `${AGOL}/CPWHPHAquaticData/FeatureServer/0`, fields: 'OBJECTID', off: 0.00002, minzoom: 7},
@@ -112,6 +135,7 @@ export const ARCHIVES = {
       // local and 4WD roads
       {id: 'roads', fields: ROADF, off: 0.00005, merge: true, map: roadProps, minzoom: 12, grid: 0.5, parts: [32, 35].map(l => ({url: `${TNM}/${l}`}))}]}
 };
+const SLIVER = 500;
 // fields ArcGIS adds that the tiles don't need
 const noise = k => /^(objectid|fid|orig_fid|globalid)$/i.test(k) || /^shape/i.test(k) || /^st_(length|area)\(/i.test(k);
 
@@ -132,12 +156,12 @@ async function each(items, n, fn) {
 }
 
 export async function run(opt) {
-  const {out, site = SITE, fetchFn = fetch, log = console.log, tippecanoe = process.env.TIPPECANOE || 'tippecanoe', retryMs = 4000, perHost = 4, minBatch = 50} = opt;
+  const {out, site = SITE, fetchFn = fetch, log = console.log, tippecanoe = process.env.TIPPECANOE || 'tippecanoe', retryMs = 4000, busyMs = 65000, busyTries = 15, busyFor = 60 * 60e3, perHost = 4, minBatch = 50} = opt;
   const built = new Date(opt.now || Date.now()).toISOString(), stamp = stampOf(built);
   const only = opt.only ? new Set(opt.only) : null;
   for (const n of only || []) if (!ARCHIVES[n]) throw new Error(`no archive named ${n}; the archives are ${Object.keys(ARCHIVES).join(', ')}`);
   mkdirSync(out, {recursive: true});
-  const work = mkdtempSync(path.join(opt.work || os.tmpdir(), 'reel-tiles-'));
+  const work = mkdtempSync(path.join(opt.work || os.tmpdir(), 'reel-tiles-')), t0 = Date.now();
 
   // at most a few requests at a time to each host
   const hosts = new Map();
@@ -147,9 +171,11 @@ export async function run(opt) {
     try { return await fn(); } finally { const next = h.q.shift(); if (next) next(); else h.n--; }
   }
   // a request read whole within its time limit; tried again after 4, 12, 36 and 108 s (not after a 404). A GET is retried at a
-  // slightly different address, since gateways can answer a repeat of a failed request from their cache at once
+  // slightly different address, since gateways can answer a repeat of a failed request from their cache at once. A service over its limit
+  // (429, as ArcGIS Online answers past 60 big-shape calls a minute) is a matter of waiting: over a minute each time, up to 15 times, on
+  // top of the other tries, but not past the build's first hour, so the job (two hours at most) still has time to publish the rest
   async function get(url, how, {ms = 120000, method = 'GET', body, tries = 5, what} = {}) {
-    for (let a = 1; ; a++) {
+    for (let a = 1, busy = 0; ; a++) {
       try {
         return await slot(new URL(url).host, async () => {
           const c = new AbortController(), t = setTimeout(() => c.abort(new Error(`no answer in ${ms / 1000} s`)), ms);
@@ -161,6 +187,13 @@ export async function run(opt) {
           } finally { clearTimeout(t); }
         });
       } catch (e) {
+        if (e.status === 429) {
+          if (++busy > busyTries || Date.now() - t0 > busyFor) throw e;
+          a--;
+          log(`  ${what || url.split('?')[0]}: busy (429); waiting ${Math.round(busyMs / 1000)} s`);
+          await sleep(busyMs * (1 + Math.random() / 4));
+          continue;
+        }
         if (a >= tries || e.status === 404) throw e;
         const wait = retryMs * 3 ** (a - 1);
         log(`  ${what || url.split('?')[0]}: ${e.message}; trying again in ${Math.round(wait / 1000)} s`);
@@ -169,14 +202,20 @@ export async function run(opt) {
     }
   }
   async function arc(url, o) {
-    const j = await get(url, r => r.json(), o);
+    // ArcGIS sends its 429 inside an ordinary answer
+    const j = await get(url, async r => {
+      const a = await r.json();
+      if (a && a.error && a.error.code === 429) throw Object.assign(new Error('busy (429)'), {status: 429});
+      return a;
+    }, o);
     if (j && j.error) throw new Error(`ArcGIS error ${j.error.code}: ${j.error.message}`);
     return j;
   }
 
   // ---------- one layer to line-delimited GeoJSON ----------
+  const areas = new Map(); // an exact layer's records by id: square meters in Colorado's box
   async function download(L, fd) {
-    let count = 0, listed = 0, edited = 0, skipped = 0;
+    let count = 0, listed = 0, edited = 0, skipped = 0, empty = 0;
     const keys = new Set();
     for (const P of L.parts || [L]) {
       const where = encodeURIComponent(P.where || L.where || '1=1');
@@ -195,7 +234,7 @@ export async function run(opt) {
           const j = await arc(`${P.url}/query?where=${where}&${envelope(cell)}&returnIdsOnly=true&f=json`, {ms: 300000, tries: 3, what: `${name} ids`});
           for (const id of j.objectIds || []) seen.add(id);
         } catch (e) {
-          if (depth >= 2 || e.status === 404) throw e;
+          if (depth >= 2 || e.status === 404 || e.status === 429) throw e;
           log(`  ${name}: listing ${cell.join(',')} in quarters (${e.message})`);
           const [w, s, e2, n] = cell, mx = +((w + e2) / 2).toFixed(6), my = +((s + n) / 2).toFixed(6);
           for (const c of [[w, s, mx, my], [mx, s, e2, my], [w, my, mx, n], [mx, my, e2, n]]) await list(c, depth + 1);
@@ -205,35 +244,46 @@ export async function run(opt) {
       const ids = [...seen].sort((a, b) => a - b), size = L.batch || Math.max(1, Math.min(meta.maxRecordCount || 1000, 500));
       if (L.grid) log(`${name}: ${ids.length} ids listed from ${cells.length} cells in ${Math.round((Date.now() - t0) / 1000)} s`);
       listed += ids.length;
+      if (L.exact) {
+        const n = (await arc(`${P.url}/query?where=${where}&${envelope(BBOX)}&returnCountOnly=true&f=json`, {what: `${name} count`})).count;
+        if (n !== ids.length) throw new Error(`the source counts ${n} records and listed ${ids.length}`);
+      }
       const batches = [];
       for (let i = 0; i < ids.length; i += size) batches.push(ids.slice(i, i + size));
       // a batch that keeps failing is asked for in halves, down to 50 features (minBatch)
-      const features = async b => {
-        const body = `objectIds=${b.join(',')}&outFields=${encodeURIComponent(L.fields || '*')}&returnGeometry=true&outSR=4326` +
-          `${L.off ? `&maxAllowableOffset=${L.off}` : ''}&geometryPrecision=6&f=geojson`;
+      const oid = meta.objectIdField || 'OBJECTID', least = L.exact ? 1 : minBatch;
+      const features = async (b, whole) => {
+        const body = `objectIds=${b.join(',')}&outFields=${encodeURIComponent(L.exact ? `${oid},${L.fields}` : L.fields || '*')}&returnGeometry=true&outSR=4326` +
+          `${whole ? '' : `${L.off ? `&maxAllowableOffset=${L.off}` : ''}&geometryPrecision=6`}&f=${L.exact ? 'json' : 'geojson'}`;
         try {
-          const j = await arc(`${P.url}/query`, {method: 'POST', body, ms: L.ms || 180000, tries: b.length > minBatch ? 3 : 5, what: `${name} features`});
+          const j = await arc(`${P.url}/query`, {method: 'POST', body, ms: L.ms || 180000, tries: b.length > least ? 3 : 5, what: `${name} features`});
           if (!Array.isArray(j.features)) throw new Error('a batch came back without features');
-          return j.features;
+          if (!L.exact) return j.features;
+          if (j.features.length !== b.length) throw new Error(`${j.features.length} of ${b.length} records came back`);
+          return j.features.map(f => ({id: f.attributes[oid], properties: f.attributes, geometry: ringsToPolygons((f.geometry || {}).rings)}));
         } catch (e) {
-          if (b.length <= minBatch || e.status === 404) throw e;
+          if (b.length <= least || e.status === 404 || e.status === 429) throw e;
           log(`  ${name}: asking for ${b.length} features in halves (${e.message})`);
           const h = Math.ceil(b.length / 2);
-          return [...await features(b.slice(0, h)), ...await features(b.slice(h))];
+          return [...await features(b.slice(0, h), whole), ...await features(b.slice(h), whole)];
         }
       };
       let done = 0, told = 0;
-      await each(batches, 3, async b => {
-        const got = await features(b);
+      await each(batches, L.exact ? 1 : 3, async b => {
+        let got = await features(b);
+        // a sliver can simplify away to nothing: it is asked for again at full detail, and left out only if it has no area there either
+        const gone = L.exact ? got.filter(f => !f.geometry).map(f => f.id) : [];
+        if (gone.length) { const again = await features(gone, true); got = got.filter(f => f.geometry).concat(again.filter(f => f.geometry)); empty += again.filter(f => !f.geometry).length; }
         let s = '';
         for (const f of got) {
           if (!f.geometry) continue;
+          if (L.exact) areas.set(f.id, squareMeters(f.geometry));
           let p = {};
           for (const [k, v] of Object.entries(f.properties || {})) if (!noise(k) && v !== null && v !== '') p[k] = v;
           Object.assign(p, P.props || {});
           if (L.map && !(p = L.map(p))) { skipped++; continue; }
           for (const k in p) keys.add(k);
-          const feat = {type: 'Feature', properties: p, geometry: f.geometry};
+          const feat = {type: 'Feature', ...(L.exact ? {id: f.id} : {}), properties: p, geometry: f.geometry};
           const mz = typeof L.minzoom === 'function' ? L.minzoom(p) : L.minzoom;
           if (mz != null) feat.tippecanoe = {minzoom: mz};
           s += JSON.stringify(feat) + '\n';
@@ -246,9 +296,9 @@ export async function run(opt) {
       });
     }
     if (!count) throw new Error('no features came back');
-    if (count + skipped < listed * 0.9) throw new Error(`only ${count + skipped} of ${listed} features came back`);
+    if (count + skipped + empty < listed * (L.exact ? 1 : 0.9)) throw new Error(`only ${count + skipped} of ${listed} features came back`);
     const source = L.parts ? L.parts[0].url.replace(/\/\d+$/, '') : L.url;
-    return {count, ...(skipped ? {skipped} : {}), fields: [...keys].sort().slice(0, 60), source, ...(L.parts ? {parts: L.parts.length} : {}), ...(edited ? {edited: new Date(edited).toISOString()} : {})};
+    return {count, ...(skipped ? {skipped} : {}), ...(empty ? {empty} : {}), fields: [...keys].sort().slice(0, 60), source, ...(L.parts ? {parts: L.parts.length} : {}), ...(edited ? {edited: new Date(edited).toISOString()} : {})};
   }
 
   // ---------- what the site has published now ----------
@@ -272,7 +322,7 @@ export async function run(opt) {
   }
 
   // ---------- each archive ----------
-  const archives = {}, warnings = [], t0 = Date.now();
+  const archives = {}, warnings = [];
   await Promise.all(Object.entries(ARCHIVES).map(async ([name, A]) => {
     // an archive rebuilt less often than weekly is copied until it is due (asking for it with --only rebuilds it anyway)
     const pub = prev && prev.archives[name], next = pub && A.everyDays ? Date.parse(pub.built) + A.everyDays * 864e5 : 0;
@@ -311,6 +361,12 @@ export async function run(opt) {
       for (const [id, f] of files) args.push('-L', `${id}:${f}`);
       try { await promisify(execFile)(tippecanoe, args, {timeout: 40 * 60e3, maxBuffer: 1 << 26}); }
       catch (e) { rmSync(dest, {force: true}); throw new Error(`tippecanoe: ${String(e.stderr || e.message).trim().slice(0, 400)}`); }
+      for (const L of A.layers) if (L.exact) {
+        const has = await idsIn(dest, L.id), lost = [...areas.keys()].filter(id => !has.has(id)), real = lost.filter(id => areas.get(id) >= SLIVER);
+        if (real.length) { rmSync(dest, {force: true}); throw new Error(`${L.id}: records ${real.slice(0, 5).join(', ')} are not in the finished archive`); }
+        if (lost.length) layers[L.id].slivers = lost.length;
+        log(`${name}/${L.id}: ${has.size} records in the archive, ${lost.length} slivers under ${SLIVER} square meters too thin to draw, ${layers[L.id].empty || 0} with no shape at the source`);
+      }
       const h = await fileHeader(dest);
       archives[name] = {file, bytes: statSync(dest).size, minzoom: h.minZoom, maxzoom: h.maxZoom, bounds: h.bounds, title: A.title, about: A.about,
         attribution: A.attribution, ...(A.note ? {note: A.note} : {}), built, layers, state: 'built', seconds: Math.round((Date.now() - started) / 1000)};
@@ -321,6 +377,10 @@ export async function run(opt) {
     } finally { for (const [, f] of files) rmSync(f, {force: true}); }
   }));
   rmSync(work, {recursive: true, force: true});
+
+  // an archive the app can't do without: stop here, so what is published now stays
+  const lost = Object.keys(ARCHIVES).filter(n => ARCHIVES[n].need && !archives[n].file && (!only || only.has(n) || (prev && prev.archives[n])));
+  if (lost.length) throw new Error(`nothing published: ${lost.map(n => `${n} could not be built or kept (${archives[n].why})`).join('; ')}`);
 
   // ---------- tiles.json, for the app: only archives that exist ----------
   const strip = ({state, why, seconds, ...a}) => a;
@@ -350,6 +410,57 @@ export async function run(opt) {
     for (const [t, m] of warnings) log(`::warning title=${esc(t)}::${esc(m)}`);
   }
   return manifest;
+}
+
+// Esri's rings to GeoJSON polygons. An outer ring runs clockwise and a hole counter-clockwise, in any order, so each hole goes with the
+// smallest outer ring around it. (Asked for GeoJSON, ArcGIS sends simplified shapes' holes as polygons of their own, which would fill a
+// forest's private inholdings in.) null when nothing is left of the shape
+export function ringsToPolygons(rings) {
+  const area = r => { let a = 0; for (let i = 1; i < r.length; i++) a += (r[i - 1][0] - r[0][0]) * (r[i][1] - r[0][1]) - (r[i][0] - r[0][0]) * (r[i - 1][1] - r[0][1]); return a / 2; };
+  const box = r => { let w = Infinity, s = Infinity, e = -Infinity, n = -Infinity; for (const [x, y] of r) { if (x < w) w = x; if (x > e) e = x; if (y < s) s = y; if (y > n) n = y; } return [w, s, e, n]; };
+  const inRing = ([x, y], r) => { let c = false; for (let i = 0, j = r.length - 1; i < r.length; j = i++) if ((r[i][1] > y) !== (r[j][1] > y) && x < (r[j][0] - r[i][0]) * (y - r[i][1]) / (r[j][1] - r[i][1]) + r[i][0]) c = !c; return c; };
+  const all = (rings || []).map(r => ({r, a: area(r), b: box(r)})).filter(x => x.r.length > 3 && x.a);
+  const outer = all.filter(x => x.a < 0).sort((p, q) => q.a - p.a).map(x => ({...x, holes: []}));
+  for (const h of all) if (h.a > 0) {
+    // a hole can touch the ring around it, so most of the middles of its sides decide
+    const mid = h.r.slice(1).map((p, i) => [(p[0] + h.r[i][0]) / 2, (p[1] + h.r[i][1]) / 2]);
+    const o = outer.find(x => -x.a >= h.a && x.b[0] <= h.b[0] && x.b[1] <= h.b[1] && x.b[2] >= h.b[2] && x.b[3] >= h.b[3] && mid.filter(p => inRing(p, x.r)).length * 2 > mid.length);
+    if (o) o.holes.push(h.r);
+  }
+  return outer.length ? {type: 'MultiPolygon', coordinates: outer.map(o => [o.r, ...o.holes].map(r => r.slice().reverse()))} : null;
+}
+
+// a ring cut to the box, one side at a time
+function inBox(ring) {
+  let r = ring;
+  for (const [i, at, sign] of [[0, BBOX[0], 1], [1, BBOX[1], 1], [0, BBOX[2], -1], [1, BBOX[3], -1]]) {
+    const out = [], ok = p => (p[i] - at) * sign >= 0;
+    for (let k = 1; k < r.length; k++) {
+      const a = r[k - 1], b = r[k], t = (at - a[i]) / (b[i] - a[i]);
+      if (ok(a)) out.push(a);
+      if (ok(a) !== ok(b)) out.push(i ? [a[0] + t * (b[0] - a[0]), at] : [at, a[1] + t * (b[1] - a[1])]);
+    }
+    if (out.length) out.push(out[0]);
+    r = out;
+  }
+  return r;
+}
+// a polygon's area inside Colorado's box (the archive holds no more of it) in square meters, near enough to tell a sliver from land
+export function squareMeters(g) {
+  let a = 0;
+  for (const p of g.coordinates) p.map(inBox).forEach((r, i) => {
+    if (!r.length) return;
+    let s = 0;
+    for (let k = 1; k < r.length; k++) s += (r[k - 1][0] - r[0][0]) * (r[k][1] - r[0][1]) - (r[k][0] - r[0][0]) * (r[k - 1][1] - r[0][1]);
+    a += (i ? -1 : 1) * Math.abs(s) / 2 * 111320 ** 2 * Math.cos(r[0][1] * Math.PI / 180);
+  });
+  return a;
+}
+// the records (by id) a layer has in a finished archive's deepest zoom
+export async function idsIn(file, layer) {
+  const ar = new Archive(fileReader(file)), h = await ar.header(), ids = new Set();
+  for await (const raw of ar.tiles(h.maxZoom)) { const L = decodeTile(raw)[layer]; if (L) for (const f of L.features) ids.add(f.id); }
+  return ids;
 }
 
 // Joins a layer's lines end to end where they share an end point and every property (and minimum zoom), so a road is one line the app can
@@ -425,6 +536,7 @@ ${rows}
 <ul><li>Streams: USGS NHDPlus High Resolution, public domain. Stream temperatures: USDA Forest Service NorWeST.</li>
 <li>Trails and roads: USDA Forest Service trails and Motor Vehicle Use Map, National Park Service trails, USGS National Digital Trails.</li>
 <li>Land status: Bureau of Land Management Surface Management Agency data, public domain. Boundaries here are simplified to about 2 m. BLM: these data are neither legal documents nor land surveys.</li>
+<li>Federal land names: ${esc(ARCHIVES.fedland.attribution)}. Public domain.</li>
 <li>Habitat, special regulations, public access properties and wildlife: Colorado Parks and Wildlife. ${esc(CPW_NOTE)}</li>
 <li>Road names and route numbers: USGS National Transportation Dataset, public domain.</li></ul>
 <p>Built by <a href="https://github.com/greg-koch1/reel-estate-tiles">github.com/greg-koch1/reel-estate-tiles</a>.</p>

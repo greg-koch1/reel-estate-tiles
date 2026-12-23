@@ -4,13 +4,13 @@
 //   TIPPECANOE=/path/to/tippecanoe node --test test/tiles.test.mjs
 import {test, before, after} from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdtempSync, readFileSync, existsSync, readdirSync, statSync, rmSync} from 'node:fs';
+import {mkdtempSync, readFileSync, existsSync, readdirSync, statSync, rmSync, writeFileSync} from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import http from 'node:http';
 import zlib from 'node:zlib';
 import {execFileSync} from 'node:child_process';
-import {run, ARCHIVES, WILD} from '../build/tiles.mjs';
+import {run, ringsToPolygons, squareMeters, ARCHIVES, WILD} from '../build/tiles.mjs';
 import {Archive, fileReader, decodeTile, tileAt, distance, covers, zxyToTileId, tileIdToZxy} from '../build/pmtiles-read.mjs';
 import {layers, arcgis, site, both, SPOT} from './fixtures.mjs';
 
@@ -21,7 +21,7 @@ const tmp = mkdtempSync(path.join(os.tmpdir(), 'tiles-test-'));
 const dir = n => path.join(tmp, n);
 const quiet = () => {};
 const DAY = (d, h = 11) => Date.UTC(2026, 11, d, h, 17);
-const build = (name, o) => run({out: dir(name), site: BASE, tippecanoe: TC, log: quiet, retryMs: 1, quiet: true, ...o});
+const build = (name, o) => run({out: dir(name), site: BASE, tippecanoe: TC, log: quiet, retryMs: 1, busyMs: 1, quiet: true, ...o});
 const open = (where, m, name) => new Archive(fileReader(path.join(where, m.archives[name].file)));
 async function tileAtSpot(ar, z, ll = SPOT) {
   const t = tileAt(ll[0], ll[1], z), raw = await ar.tile(z, t.x, t.y);
@@ -45,14 +45,14 @@ test('tile ids follow the PMTiles Hilbert order', () => {
   }
 });
 
-test('first build: seven dated archives, tiles.json and the page', () => {
-  assert.deepEqual(Object.keys(m1.archives), ['streams', 'temps', 'trails', 'land', 'cpw', 'wildlife', 'roads']);
+test('first build: eight dated archives, tiles.json and the page', () => {
+  assert.deepEqual(Object.keys(m1.archives), ['streams', 'temps', 'trails', 'land', 'fedland', 'cpw', 'wildlife', 'roads']);
   assert.equal(m1.built, '2026-12-07T11:17:00.000Z');
   const files = readdirSync(dir('one')).sort();
-  assert.deepEqual(files, ['.nojekyll', 'cpw-20261207-1117.pmtiles', 'index.html', 'land-20261207-1117.pmtiles', 'roads-20261207-1117.pmtiles', 'streams-20261207-1117.pmtiles',
+  assert.deepEqual(files, ['.nojekyll', 'cpw-20261207-1117.pmtiles', 'fedland-20261207-1117.pmtiles', 'index.html', 'land-20261207-1117.pmtiles', 'roads-20261207-1117.pmtiles', 'streams-20261207-1117.pmtiles',
     'temps-20261207-1117.pmtiles', 'tiles.json', 'trails-20261207-1117.pmtiles', 'wildlife-20261207-1117.pmtiles']);
   assert.deepEqual(JSON.parse(readFileSync(dir('one') + '/tiles.json', 'utf8')), m1);
-  const zooms = {streams: [9, 14], temps: [8, 13], trails: [9, 14], land: [5, 13], cpw: [6, 14], wildlife: [5, 12], roads: [7, 14]};
+  const zooms = {streams: [9, 14], temps: [8, 13], trails: [9, 14], land: [5, 13], fedland: [13, 13], cpw: [6, 14], wildlife: [5, 12], roads: [7, 14]};
   for (const [n, a] of Object.entries(m1.archives)) {
     assert.equal(m1.status[n].state, 'built', n);
     assert.equal(a.bytes, statSync(path.join(dir('one'), a.file)).size, n);
@@ -62,7 +62,7 @@ test('first build: seven dated archives, tiles.json and the page', () => {
     assert.ok(!('state' in a) && !('why' in a) && !('seconds' in a), n);
   }
   const count = Object.fromEntries(Object.entries(m1.archives).map(([n, a]) => [n, Object.fromEntries(Object.entries(a.layers).map(([k, v]) => [k, v.count]))]));
-  assert.deepEqual(count, {streams: {flowlines: 5}, temps: {temps: 2}, trails: {usfs: 1, nps: 3, tnm: 19, mvum: 1}, land: {sma: 2},
+  assert.deepEqual(count, {streams: {flowlines: 5}, temps: {temps: 2}, trails: {usfs: 1, nps: 3, tnm: 19, mvum: 1}, land: {sma: 2}, fedland: {fedland: 6},
     cpw: {cutthroat: 1, native: 1, cpw_land: 1, regs_streams: 1, regs_lakes: 1, regs_properties: 1, regs_ends: 2}, wildlife: {wildlife: 33}, roads: {highways: 8, roads: 3}});
   assert.deepEqual(m1.archives.land.layers.sma.fields, ['ADMIN_AGENCY_CODE', 'ADMIN_UNIT_NAME']);
   assert.deepEqual(m1.archives.cpw.layers.cutthroat.fields, []);
@@ -76,6 +76,8 @@ test('first build: seven dated archives, tiles.json and the page', () => {
   const html = readFileSync(dir('one') + '/index.html', 'utf8');
   for (const a of Object.values(m1.archives)) assert.ok(html.includes(`href="${a.file}"`), a.file);
   assert.match(html, /neither legal documents nor land surveys/);
+  assert.match(html, /Protected Areas Database of the United States \(PAD-US\) 4\.1: U\.S\. Geological Survey data release, https:\/\/doi\.org\/10\.5066\/P96WBCHS/);
+  assert.deepEqual(m1.archives.fedland.layers.fedland.fields, ['Des_Tp', 'FeatClass', 'Mang_Name', 'Unit_Nm']);
   assert.doesNotMatch(html, /Not available this week/);
 });
 
@@ -161,6 +163,115 @@ test('land: the agency under the spot, holes respected, one feature per request'
   assert.ok(posts.every(r => !r.ids.includes(',')));
 });
 
+// the records at a point, by name
+const unitsAt = async (ar, ll) => {
+  const t = await tileAtSpot(ar, 13, ll);
+  if (!t) return [];
+  const [x, y] = pt(13, t.fedland.extent, ll);
+  return t.fedland.features.filter(f => covers(f, x, y)).map(f => f.properties.Unit_Nm).sort();
+};
+test('fedland: every overlapping unit, holes and islands respected, names as PAD-US writes them', async () => {
+  const ar = open(dir('one'), m1, 'fedland'), WILDERNESS = 'Comanche Peak  Wilderness Area', FOREST = 'Roosevelt National Forest';
+  assert.deepEqual(await unitsAt(ar, SPOT), [WILDERNESS, FOREST]);
+  const at = await tileAtSpot(ar, 13), wild = at.fedland.features.find(f => f.properties.Des_Tp === 'WA');
+  assert.deepEqual(wild.properties, {FeatClass: 'Designation', Mang_Name: 'USFS', Des_Tp: 'WA', Unit_Nm: WILDERNESS});
+  assert.deepEqual(await unitsAt(ar, [-105.783, 40.6415]), [], 'the inholding, outside the wilderness');
+  assert.deepEqual(await unitsAt(ar, [-105.775, 40.65]), [FOREST], 'the island of forest inside it');
+  assert.deepEqual(await unitsAt(ar, [-106.07, 40.42]), [FOREST], 'its second part');
+  assert.deepEqual(await unitsAt(ar, [-106.42, 39.215]), Array(2).fill('Leadville National Fish Hatchery'), 'both records');
+  assert.deepEqual(await unitsAt(ar, [-107.14, 39.83]), ['Hack Lake Wilderness Study Area'], 'a tiny unit keeps its shape');
+  assert.deepEqual(await unitsAt(ar, [-107.1405, 39.83]), [], 'just outside it');
+  assert.deepEqual(await unitsAt(ar, [-104.5, 39.5]), [], 'nothing on the plains');
+});
+test('fedland: a tile wholly inside a unit still has it, and nothing is kept far past the state line', async () => {
+  const ar = open(dir('one'), m1, 'fedland'), ll = [-105.90, 40.55], t = tileAt(...ll, 13);
+  // the forest's own edges are more than a tile away on every side
+  const lon = x => x / 2 ** 13 * 360 - 180;
+  assert.ok(lon(t.x) > -105.95 && lon(t.x + 1) < -105.65);
+  const L = (await tileAtSpot(ar, 13, ll)).fedland;
+  assert.equal(L.features.length, 1);
+  assert.deepEqual(L.features[0].parts.map(r => r.every(([x, y]) => x <= 0 || y <= 0 || x >= L.extent || y >= L.extent)), [true], 'its outline is the tile edge');
+  assert.deepEqual(await unitsAt(ar, ll), ['Roosevelt National Forest']);
+  assert.deepEqual(await unitsAt(ar, [-107.2, 41.0]), ['Rawlins Field Office']);
+  assert.equal(await tileAtSpot(ar, 13, [-107.2, 41.4]), null);
+});
+test('fedland: many units crowded into one tile are all kept', async () => {
+  const data = layers(), n = 400;
+  data.fedland = Array.from({length: n}, (_, i) => {
+    const a = i / n * Math.PI * 2, c = [SPOT[0] + Math.cos(a) * 0.002, SPOT[1] + Math.sin(a) * 0.002], ring = Array.from({length: 900}, (_, k) => [c[0] + Math.cos(-k / 450 * Math.PI) * 0.006, c[1] + Math.sin(-k / 450 * Math.PI) * (0.005 + (k % 2) * 0.0008)]);
+    return {id: i + 1, props: {FeatClass: 'Fee', Mang_Name: 'USFS', Des_Tp: 'NF', Unit_Nm: `Forest ${i}`}, geometry: {type: 'Polygon', coordinates: [[...ring, ring[0]]]}};
+  });
+  const m = await build('crowded', {fetchFn: both(BASE, arcgis(data), site(BASE, null)), now: DAY(7), only: ['fedland']});
+  const ar = open(dir('crowded'), m, 'fedland'), t = tileAt(...SPOT, 13);
+  assert.ok((await ar.tile(13, t.x, t.y)).length > 500000, 'past the size a drawing tile is held to');
+  assert.equal(new Set(await unitsAt(ar, SPOT)).size, n);
+});
+test('Esri rings: each hole goes in the smallest ring around it, and a shape with nothing left is none', () => {
+  const sq = (x, y, r, hole) => { const a = [[x - r, y - r], [x - r, y + r], [x + r, y + r], [x + r, y - r], [x - r, y - r]]; return hole ? a.reverse() : a; };
+  const g = ringsToPolygons([sq(0, 0, 1, true), sq(0, 0, 4, true), sq(20, 0, 5), sq(0, 0, 10), sq(0, 0, 2)]);
+  const size = r => Math.abs(r[0][0] - r[2][0]);
+  assert.deepEqual(g.coordinates.map(p => p.map(size)), [[4, 2], [10], [20, 8]]);
+  assert.equal(ringsToPolygons([]), null);
+  assert.equal(ringsToPolygons(undefined), null);
+  assert.equal(ringsToPolygons([[[0, 0], [1, 1], [0, 0]]]), null);
+});
+test('fedland: a sliver with no area is counted and left out, but real land that goes missing fails the build', async () => {
+  const data = layers(), rec = (id, geometry) => ({id, props: {FeatClass: 'Fee', Mang_Name: 'BLM', Des_Tp: 'PUB', Unit_Nm: 'Moab Field Office'}, geometry});
+  const strip = (x, y, w, h) => ({type: 'Polygon', coordinates: [[[x, y], [x + w, y], [x + w, y + h], [x, y + h], [x, y]]]});
+  // no shape at all; a hair 10 cm wide; a strip 20 m wide that only simplifying takes away
+  data.fedland.push(rec(7, {type: 'Polygon', coordinates: [[]]}), rec(8, strip(-106.6, 39.0, 0.000001, 0.0005)), rec(9, strip(-106.7, 39.0, 0.0002, 0.002)));
+  const svc = arcgis(data, {vanish: {fedland: [9]}});
+  const m = await build('slivers', {fetchFn: both(BASE, svc, site(BASE, null)), now: DAY(7), only: ['fedland']}), L = m.archives.fedland.layers.fedland;
+  assert.deepEqual([L.count, L.empty, L.slivers], [8, 1, 1]);
+  assert.deepEqual(await unitsAt(open(dir('slivers'), m, 'fedland'), [-106.6999, 39.001]), ['Moab Field Office'], 'asked for again at full detail');
+  assert.deepEqual(svc.log.filter(r => r.key === 'fedland' && r.ids && r.whole).map(r => r.ids), ['7,9']);
+  // a Utah unit that only grazes the box: its land inside the box is what counts
+  const sq = (e, n) => ({type: 'MultiPolygon', coordinates: [[[[-110, 38], [e, 38], [e, n], [-110, n], [-110, 38]]]]});
+  assert.equal(squareMeters(sq(-109.1, 39)), 0);
+  assert.equal(Math.round(squareMeters(sq(-109.09, 38.01)) / 1e4), 98);
+  const wide = layers();
+  wide.fedland.push(rec(7, strip(-110, 38, 0.900001, 0.01)));
+  const w = await build('grazes', {fetchFn: both(BASE, arcgis(wide), site(BASE, null)), now: DAY(7), only: ['fedland']});
+  assert.deepEqual([w.archives.fedland.layers.fedland.count, w.archives.fedland.layers.fedland.slivers], [7, 1]);
+  // tippecanoe writing an archive without one of the records
+  const tc = path.join(tmp, 'lossy.sh');
+  writeFileSync(tc, `#!/bin/bash\nf="\${!#}"; f="\${f#fedland:}"; sed -i 1d "$f"; exec "${TC}" "$@"\n`, {mode: 0o755});
+  await assert.rejects(build('lossy', {fetchFn: both(BASE, arcgis(layers()), site(BASE, null)), now: DAY(7), only: ['fedland'], tippecanoe: tc}), /records 1 are not in the finished archive/);
+});
+test('fedland: a busy service (429) is waited out, asked in small batches, and every record is counted', async () => {
+  const lines = [], svc = arcgis(layers(), {busy: {fedland: 9}});
+  const m = await build('busy', {fetchFn: both(BASE, svc, site(BASE, null)), now: DAY(7), only: ['fedland'], log: l => lines.push(l)});
+  assert.equal(m.status.fedland.state, 'built');
+  assert.equal(m.archives.fedland.layers.fedland.count, 6);
+  assert.equal(lines.filter(l => /busy \(429\); waiting \d+ s$/.test(l)).length, 9);
+  const asked = svc.log.filter(r => r.key === 'fedland' && r.ids).map(r => r.ids.split(',').length);
+  assert.ok(asked.every(n => n <= 5), asked.join());
+  // over a minute between tries when it is for real
+  const waits = [], real = globalThis.setTimeout;
+  globalThis.setTimeout = (fn, ms, ...a) => { waits.push(ms); return real(fn, ms >= 60000 && ms < 90000 ? 1 : ms, ...a); };
+  try { await build('busy2', {fetchFn: both(BASE, arcgis(layers(), {busy: {fedland: 2}}), site(BASE, null)), now: DAY(7), only: ['fedland'], busyMs: undefined}); }
+  finally { globalThis.setTimeout = real; }
+  assert.equal(waits.filter(w => w >= 65000 && w < 82000).length, 2);
+});
+test('fedland: a short or failed download keeps the archive published last time, and a first build fails instead of publishing without it', async () => {
+  const at = (name, opt, pub) => build(name, {fetchFn: both(BASE, arcgis(layers(), opt), site(BASE, pub ? dir('one') : null)), now: DAY(14), only: ['fedland'], busyTries: 3});
+  for (const [name, opt, why] of [['always-busy', {busy: {fedland: 1e6}}, /429/], ['down', {fail: {fedland: 500}}, /HTTP 500/], ['miscount', {short: {fedland: 1}}, /the source counts 7 records and listed 6/], ['cut', {cut: {fedland: true}}, /0 of 1 records came back/]]) {
+    const m = await at(`fed-${name}`, opt, true);
+    assert.equal(m.status.fedland.state, 'kept', name);
+    assert.match(m.status.fedland.why, why);
+    assert.deepEqual(m.archives.fedland, m1.archives.fedland);
+    assert.ok(readFileSync(path.join(dir(`fed-${name}`), m.archives.fedland.file)).equals(readFileSync(path.join(dir('one'), m1.archives.fedland.file))), name);
+    await assert.rejects(at(`first-${name}`, opt, false), e => /^nothing published: fedland could not be built or kept/.test(e.message) && why.test(e.message), name);
+    assert.ok(!existsSync(dir(`first-${name}`) + '/tiles.json'), name);
+  }
+  // the build's first hour is the longest it waits, and another archive's rebuild never drops a published fedland it couldn't copy
+  const lines = [], late = await build('fed-late', {fetchFn: both(BASE, arcgis(layers(), {busy: {fedland: 1e6}}), site(BASE, dir('one'))), now: DAY(14), only: ['fedland'], busyFor: -1, log: l => lines.push(l)});
+  assert.equal(late.status.fedland.state, 'kept');
+  assert.equal(lines.filter(l => /busy \(429\); waiting/.test(l)).length, 0);
+  const noCopy = async u => (/fedland-/.test(u) ? new Response('gone', {status: 404}) : site(BASE, dir('one'))(u));
+  await assert.rejects(build('fed-lost', {fetchFn: both(BASE, arcgis(layers()), noCopy), now: DAY(14), only: ['land']}), /nothing published: fedland could not be built or kept \(not rebuilt this run; the published copy did not download/);
+});
+
 test('cpw: habitat and regulations from zoom 7, ArcGIS fields cleaned out', async () => {
   const ar = open(dir('one'), m1, 'cpw');
   const z6 = await tileAtSpot(ar, 6);
@@ -193,7 +304,7 @@ test('wildlife: one layer tagged with the CPW layer id, mule deer left out', asy
 });
 
 test('the decoder agrees with tippecanoe-decode', {skip: !existsSync(path.join(path.dirname(TC), 'tippecanoe-decode')) && 'no tippecanoe-decode'}, async () => {
-  for (const [name, z] of [['streams', 14], ['trails', 14], ['land', 13], ['cpw', 14], ['wildlife', 12]]) {
+  for (const [name, z] of [['streams', 14], ['trails', 14], ['land', 13], ['fedland', 13], ['cpw', 14], ['wildlife', 12]]) {
     const t = tileAt(SPOT[0], SPOT[1], z), file = path.join(dir('one'), m1.archives[name].file);
     const theirs = JSON.parse(execFileSync(path.join(path.dirname(TC), 'tippecanoe-decode'), [file, String(z), String(t.x), String(t.y)], {encoding: 'utf8'}));
     const ours = decodeTile(await new Archive(fileReader(file)).tile(z, t.x, t.y));
@@ -212,22 +323,23 @@ test('a failing or shrunken source keeps the archive published last time; the st
   const svc = arcgis(layers(), {fail: {temps: 500, sma: 'Unable to complete operation.'}, only: {tnm: [1, 2, 3, 4, 5]}});
   m2 = await build('two', {fetchFn: both(BASE, svc, site(BASE, dir('one'))), now: DAY(14)});
   assert.deepEqual(Object.fromEntries(Object.entries(m2.status).map(([n, s]) => [n, s.state])),
-    {streams: 'current', temps: 'kept', trails: 'kept', land: 'kept', cpw: 'built', wildlife: 'built', roads: 'current'});
+    {streams: 'current', temps: 'kept', trails: 'kept', land: 'kept', fedland: 'current', cpw: 'built', wildlife: 'built', roads: 'current'});
   assert.equal(m2.status.streams.why, 'rebuilt every 28 days; next after 2027-01-04');
   assert.equal(m2.status.roads.why, 'rebuilt every 28 days; next after 2027-01-04');
+  assert.equal(m2.status.fedland.why, 'rebuilt every 28 days; next after 2027-01-04');
   assert.equal(m2.status.temps.why, 'HTTP 500');
   assert.equal(m2.status.trails.why, 'tnm: 5 features, down from 19 last time');
   assert.equal(m2.status.land.why, 'ArcGIS error 400: Unable to complete operation.');
-  for (const n of ['streams', 'temps', 'trails', 'land', 'roads']) {
+  for (const n of ['streams', 'temps', 'trails', 'land', 'fedland', 'roads']) {
     assert.deepEqual(m2.archives[n], m1.archives[n], n);
     assert.ok(readFileSync(path.join(dir('two'), m2.archives[n].file)).equals(readFileSync(path.join(dir('one'), m1.archives[n].file))), n);
   }
   assert.equal(m2.archives.cpw.file, 'cpw-20261214-1117.pmtiles');
-  assert.equal(svc.log.filter(r => r.key === 'flowlines' || /^tnm\d/.test(r.key || '')).length, 0, 'the streams and roads services are not asked');
+  assert.equal(svc.log.filter(r => r.key === 'flowlines' || r.key === 'fedland' || /^tnm\d/.test(r.key || '')).length, 0, 'the streams, roads and PAD-US services are not asked');
   const tempTries = svc.log.filter(r => r.key === 'temps');
   assert.equal(tempTries.length, 5, 'tried five times');
   assert.deepEqual(tempTries.map(r => new URL(r.url).searchParams.get('try')), [null, '2', '3', '4', '5']);
-  assert.equal(readdirSync(dir('two')).filter(f => f.endsWith('.pmtiles')).length, 7);
+  assert.equal(readdirSync(dir('two')).filter(f => f.endsWith('.pmtiles')).length, 8);
   const html = readFileSync(dir('two') + '/index.html', 'utf8');
   assert.match(html, /streams-20261207-1117\.pmtiles/);
   assert.match(html, /cpw-20261214-1117\.pmtiles/);
@@ -304,7 +416,7 @@ test('a first build with a broken source leaves that archive out', async () => {
   assert.equal(m.status.wildlife.state, 'missing');
   assert.equal(m.status.wildlife.why, 'HTTP 500');
   assert.ok(!m.archives.wildlife);
-  assert.equal(Object.keys(m.archives).length, 6);
+  assert.equal(Object.keys(m.archives).length, 7);
   assert.match(readFileSync(dir('four') + '/index.html', 'utf8'), /Not available this week:<\/p><ul><li>wildlife: /);
 });
 
@@ -365,6 +477,7 @@ test('the browser check reads every archive through byte ranges', {skip: !chromi
         assert.equal(res.built, m1.built);
         assert.match(res.archives.streams.spot[0], /^nearest flowlines \d+ m \(Cache la Poudre River\)$/);
         assert.ok(res.archives.land.spot.includes('inside sma (USFS)'));
+        assert.ok(res.archives.fedland.spot.some(s => /^inside fedland \(.*Roosevelt National Forest/.test(s)), res.archives.fedland.spot.join());
         assert.ok(res.archives.wildlife.spot.includes('inside wildlife (33)'));
         assert.ok(res.archives.cpw.spot.includes('inside cutthroat (unnamed)'));
         assert.deepEqual(res.acceptEncoding, ['identity']);

@@ -144,6 +144,14 @@ export class Archive {
     }
     throw new Error('directories are nested too deep');
   }
+  // every different tile of one zoom, uncompressed (a run of equal tiles, such as the middle of a forest, comes once)
+  async *tiles(z) {
+    const h = await this.header(), dirs = [[h.rootDirectoryOffset, h.rootDirectoryLength]];
+    while (dirs.length) for (const e of await this.directory(...dirs.pop())) {
+      if (e.runLength === 0) dirs.push([h.leafDirectoryOffset + e.offset, e.length]);
+      else if (tileIdToZxy(e.tileId)[0] === z) yield inflate(await this.read(h.tileDataOffset + e.offset, e.length), h.tileCompression, 'tile');
+    }
+  }
 }
 // a local archive file
 export function fileReader(file) {
