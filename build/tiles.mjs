@@ -64,6 +64,17 @@ export function roadProps(p) {
   return o.ref || o.n || o.fs ? o : null;
 }
 
+// Trail labels for the app: a USGS trail's name and number, and nothing else, so the short pieces USGS cuts a trail into are alike and join
+// end to end. A name that only says there isn't one is dropped (matched whole: No Name Ridge and Unnamed Creek Trail are real), and one
+// that is only digits is a BLM route number. A trail with neither is kept: it is drawn without a label
+export function trailProps(p) {
+  const text = v => String(v == null ? '' : v).replace(/\s+/g, ' ').trim(), o = {};
+  const n = text(p.name), no = text(p.trailnumber);
+  if (n && !/^(unknown|unnamed|no name)$/i.test(n)) o.name = /^\d+$/.test(n) ? `#${n}` : n;
+  if (no) o.trailnumber = no;
+  return o;
+}
+
 // The federal units the app's spot card can name: the same question as RD.PADUS_SPOT in the app's page (keep the two in step). They are
 // the national parks, forests, grasslands and refuges, wilderness and study areas, conservation areas, monuments, recreation areas and wild
 // and scenic rivers search finds, plus BLM field offices (PUB), fish hatcheries (FOTH) and military bases (MIL)
@@ -92,14 +103,17 @@ export const ARCHIVES = {
     about: 'NorWeST modeled August stream temperatures (1993–2011 scenario).', layers: [
       {id: 'temps', url: `${FS}/EDW_NorWeST_StreamTemperatures_01/MapServer/2`, where: 's1_93_11 > -50', fields: 's1_93_11,gnis_name', off: 0.00002}]},
   trails: {z: [9, 14], opts: LINES, title: 'Trails and forest roads', attribution: 'USDA Forest Service, National Park Service, USGS',
-    about: 'National Forest trails, National Park trails, USGS National Digital Trails and Motor Vehicle Use Map roads.', layers: [
-      {id: 'usfs', url: `${FS}/EDW_TrailNFSPublish_01/MapServer/0`, fields: 'trail_name,trail_no,trail_class,allowed_terra_use,gis_miles', off: 0.00001},
+    about: 'National Forest trails, National Park trails, other trails (BLM, state and local) from the USGS National Digital Trails, and Motor Vehicle Use Map roads. Winter-only routes are left out.', layers: [
+      // not the snow routes (SNOW)
+      {id: 'usfs', url: `${FS}/EDW_TrailNFSPublish_01/MapServer/0`, where: "trail_type='TERRA'", fields: 'trail_name,trail_no,trail_class,allowed_terra_use,gis_miles', off: 0.00001},
       // the GeoPlatform copy (September 2026) is the backup: in December the Park Service service dropped about two thirds of the
       // country's trails, Rocky Mountain National Park's among them
       {id: 'nps', url: 'https://mapservices.nps.gov/arcgis/rest/services/NationalDatasets/NPS_Public_Trails/MapServer/0', fields: 'TRLNAME,TRLCLASS,TRLUSE,UNITNAME,SEASONAL,SEASDESC', off: 0.00001,
         backup: 'https://services2.arcgis.com/FiaPA4ga0iQKduv3/arcgis/rest/services/National_Park_Service_Trails/FeatureServer/0'},
-      {id: 'tnm', url: 'https://carto.nationalmap.gov/arcgis/rest/services/transportation/MapServer/37', off: 0.00001,
-        fields: 'name,trailnumber,hikerpedestrian,packsaddle,bicycle,motorcycle,ohvover50inches,lengthmiles,primarytrailmaintainer'},
+      // USGS also carries the Forest Service's and Park Service's trails, which would be second copies of the two layers above. They are told
+      // by who sent them in, not by primarytrailmaintainer, which would also drop 32 miles of the Continental Divide Trail
+      {id: 'tnm', url: `${TNM}/37`, where: "sourceoriginator NOT IN ('U.S. Forest Service','National Park Service') AND trailtype <> 'Snow Trail'", off: 0.00001,
+        fields: 'name,trailnumber', map: trailProps, merge: true},
       {id: 'mvum', url: `${FS}/EDW_MVUM_01/MapServer/1`, fields: MVUM, off: 0.00001}]},
   land: {z: [5, 13], opts: AREAS, title: 'BLM land status', attribution: 'Bureau of Land Management (boundaries simplified to about 2 m)',
     about: 'Surface management agency and unit (federal and state land; private land is left out). Neither legal documents nor land surveys.', layers: [

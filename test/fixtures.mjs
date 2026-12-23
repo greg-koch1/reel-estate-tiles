@@ -12,6 +12,9 @@ const shape = {Shape_Length: 0.0123};
 // a road as USGS's transportation service stores it: every route and name field, most of them empty
 const road = p => ({permanent_identifier: '{ABC}', interstate: null, us_route: null, state_route: null, interstate_a: null, us_route_a: null, state_route_a: null,
   county_route: null, federal_lands_route: null, name: null, mtfcc_code: 'S1400', ...p});
+// a trail as USGS's transportation service stores it. Who maintains it isn't who sent it in: the build must go by the second
+export const usgsTrail = p => ({name: null, trailnumber: null, trailtype: 'Terra Trail', hikerpedestrian: 'Y', packsaddle: 'N', bicycle: 'Y', motorcycle: 'N', ohvover50inches: 'N', lengthmiles: 1.2,
+  primarytrailmaintainer: 'USFS', sourceoriginator: 'Bureau of Land Management', ...p});
 
 // features per layer id (url's last part identifies the layer); props as the service stores them
 export function layers() {
@@ -29,13 +32,18 @@ export function layers() {
       line([[-106.9, 38.9], [-106.85, 38.95]], {s1_93_11: 9.4, gnis_name: null}),
       line([[-107.0, 39.0], [-107.1, 39.1]], {s1_93_11: -9999, gnis_name: 'No Model Creek'})
     ],
-    usfs: [line([[-105.8046, 40.6281], [-105.81, 40.62], [-105.83, 40.60]], {trail_name: 'BIG SOUTH', trail_no: '944', trail_class: '3', allowed_terra_use: '1', gis_miles: 6.8})],
+    // a trail and a snow route
+    usfs: [line([[-105.8046, 40.6281], [-105.81, 40.62], [-105.83, 40.60]], {trail_name: 'BIG SOUTH', trail_no: '944', trail_type: 'TERRA', trail_class: '3', allowed_terra_use: '1', gis_miles: 6.8}),
+      line([[-105.8046, 40.6281], [-105.80, 40.62]], {trail_name: 'BIG SOUTH WINTER', trail_no: '944S', trail_type: 'SNOW', trail_class: '2', allowed_terra_use: null, gis_miles: 1})],
     nps: [line([[-105.68, 40.34], [-105.66, 40.35]], {TRLNAME: 'Bear Lake Trail', TRLCLASS: 'Class 4', TRLUSE: 'Hiker', UNITNAME: 'Rocky Mountain National Park', SEASONAL: 'No', SEASDESC: null}),
       line([[-105.64, 40.31], [-105.62, 40.30]], {TRLNAME: 'Glacier Gorge Trail', TRLCLASS: 'Class 4', TRLUSE: 'Hiker', UNITNAME: 'Rocky Mountain National Park', SEASONAL: 'No', SEASDESC: null}),
       line([[-108.49, 37.18], [-108.48, 37.17]], {TRLNAME: 'Petroglyph Point Trail', TRLCLASS: 'Class 3', TRLUSE: 'Hiker', UNITNAME: 'Mesa Verde National Park', SEASONAL: 'Yes', SEASDESC: 'Closed in winter'})],
-    tnm: Array.from({length: 20}, (_, i) => i === 7 ? {props: {name: 'Lost Line'}, geometry: null}
-      : line([[-105.5 + i * 0.01, 40.2], [-105.49 + i * 0.01, 40.21]], {name: `Trail ${i}`, trailnumber: String(100 + i), hikerpedestrian: 'Y', packsaddle: 'N', bicycle: 'Y',
-        motorcycle: 'N', ohvover50inches: 'N', lengthmiles: 1.2, primarytrailmaintainer: 'USFS'})),
+    // BLM trails, one with no shape; then what the build leaves out: second copies of the Forest Service's and Park Service's trails, and a snow route
+    tnm: [...Array.from({length: 20}, (_, i) => i === 7 ? {props: usgsTrail({name: 'Lost Line'}), geometry: null}
+      : line([[-105.5 + i * 0.01, 40.2], [-105.49 + i * 0.01, 40.21]], usgsTrail({name: `Trail ${i}`, trailnumber: String(100 + i)}))),
+      line([[-105.8046, 40.6281], [-105.81, 40.62]], usgsTrail({name: 'Big South', trailnumber: '944', sourceoriginator: 'U.S. Forest Service'})),
+      line([[-105.8046, 40.6282], [-105.81, 40.63]], usgsTrail({name: 'Bear Lake Trail', sourceoriginator: 'National Park Service'})),
+      line([[-105.8046, 40.6283], [-105.80, 40.63]], usgsTrail({name: 'Cameron Pass Ski Trail', trailtype: 'Snow Trail', sourceoriginator: 'Colorado Parks and Wildlife'}))],
     mvum: [line([[-105.805, 40.627], [-105.81, 40.63]], {name: 'LONG DRAW', id: '156', symbol: '11', mvum_symbol_name: 'Road, Highway Legal Vehicles Only', seasonal: 'seasonal',
       passengervehicle: 'open', passengervehicle_datesopen: '07/01-11/15', highclearancevehicle: null, highclearancevehicle_datesopen: null, atv: null, atv_datesopen: null,
       motorcycle: null, motorcycle_datesopen: null, operationalmaintlevel: '3 - SUITABLE FOR PASSENGER CARS', surfacetype: 'AGG - CRUSHED AGGREGATE OR GRAVEL'})],
@@ -109,6 +117,8 @@ const WHERE = {
   [PADUS_SPOT]: () => true,
   '1=1': () => true,
   's1_93_11 > -50': p => p.s1_93_11 > -50,
+  "trail_type='TERRA'": p => p.trail_type === 'TERRA',
+  "sourceoriginator NOT IN ('U.S. Forest Service','National Park Service') AND trailtype <> 'Snow Trail'": p => !['U.S. Forest Service', 'National Park Service'].includes(p.sourceoriginator) && p.trailtype !== 'Snow Trail',
   "ACTIVITYCO IS NULL OR ACTIVITYCO NOT LIKE 'MD%'": p => p.ACTIVITYCO == null || !String(p.ACTIVITYCO).startsWith('MD')
 };
 function bbox(g) {
