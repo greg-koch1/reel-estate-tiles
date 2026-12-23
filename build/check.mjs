@@ -22,10 +22,11 @@ export const AT = {
   temps: {z: 13, near: ['temps']},
   trails: {z: 14, near: ['usfs', 'nps', 'tnm', 'mvum']},
   land: {z: 13, cover: ['sma']},
+  fedland: {z: 13, cover: ['fedland']},
   cpw: {z: 13, near: ['regs_streams', 'regs_ends'], cover: ['cutthroat', 'native', 'cpw_land', 'regs_lakes', 'regs_properties']},
   wildlife: {z: 12, cover: ['wildlife']}
 };
-const NAMES = ['gnis_name', 'trail_name', 'TRLNAME', 'name', 'PropName', 'ADMIN_AGENCY_CODE', 'LOC_ID', 's1_93_11', 'lid'];
+const NAMES = ['gnis_name', 'trail_name', 'TRLNAME', 'name', 'PropName', 'Unit_Nm', 'ADMIN_AGENCY_CODE', 'LOC_ID', 's1_93_11', 'lid'];
 
 export async function check({site = SITE, built, from, browser, log = console.log, waitMs = 5 * 60e3}) {
   const page = await browser.newPage(), sent = [];
@@ -102,9 +103,11 @@ export async function check({site = SITE, built, from, browser, log = console.lo
         if (hit.length) R.spot.push(`inside ${id} (${hit.map(label).join(', ')})`);
       }
       if (name === 'land' && !R.spot.some(s => s.startsWith('inside sma'))) warn(`land: no land status under ${SPOT.name}, which is national forest`);
+      // the app names federal land from this archive, so what it says at a known spot is part of the check
+      if (name === 'fedland') for (const n of ['Comanche Peak Wilderness', 'Roosevelt National Forest']) if (!R.spot.some(s => s.replace(/  +/g, ' ').includes(n))) fail(`fedland: ${n} is not at ${SPOT.name}`);
     } catch (e) { fail(`${name}: ${e.message}`); }
   }
-  for (const n of ['streams', 'temps', 'trails', 'land', 'cpw', 'wildlife']) if (!m.archives[n]) warn(`${n}: not in tiles.json (${(m.status && m.status[n] && m.status[n].why) || 'no reason given'})`);
+  for (const n of ['streams', 'temps', 'trails', 'land', 'fedland', 'cpw', 'wildlife', 'roads']) if (!m.archives[n]) warn(`${n}: not in tiles.json (${(m.status && m.status[n] && m.status[n].why) || 'no reason given'})`);
   res.acceptEncoding = [...new Set(sent.filter(h => h.range).map(h => h['accept-encoding'] || '(none)'))];
   await page.close();
   return res;

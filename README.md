@@ -16,8 +16,10 @@ tiles hourly. This site changes once a week and is on the same `greg-koch1.githu
 | `temps` | `temps`: modeled August stream temperature (s1_93_11, gnis_name) | 8–13 | USFS NorWeST |
 | `trails` | `usfs`, `nps`, `tnm` trails and `mvum` forest roads, with the fields the app reads | 9–14 | USFS, NPS, USGS |
 | `land` | `sma`: surface management agency (ADMIN_AGENCY_CODE, ADMIN_UNIT_NAME), simplified to about 2 m | 5–13 | BLM |
+| `fedland` | `fedland`: federal units by name for the app's spot card (FeatClass, Mang_Name, Des_Tp, Unit_Nm, as PAD-US writes them), simplified to about 2 m. For looking up a point, not for drawing: units overlap, and every one is whole in every tile it touches | 13 | USGS PAD-US |
 | `cpw` | `cutthroat` and `native` habitat, `regs_streams`, `regs_lakes`, `regs_properties`, `regs_ends`, `cpw_land` (PropName, PropType, CPW_URL) | 6–14 (habitat and regulations from 7) | CPW |
 | `wildlife` | `wildlife`: the app's 33 CPW species layers in one, each feature tagged with its CPW layer id `lid` (mule deer left out of 34 and 40) | 5–12 | CPW |
+| `roads` | `highways` and `roads`: route numbers, road names and Forest Service road numbers for labels, segments joined end to end | 7–14 (local roads from 12) | USGS NTD |
 
 Field names keep their original case. File names carry the build's UTC date and time (`streams-20261207-1117.pmtiles`), so a browser never mixes two builds.
 
@@ -35,9 +37,18 @@ Field names keep their original case. File names carry the build's UTC date and 
 such as `usfs: HTTP 503`.)
 
 `status` says what happened to each archive this run: `built`; `kept` (a source failed, came back empty, or shrank by more than half,
-so last week's archive was copied over, and its entry keeps its own `built` date); `current` (not rebuilt in a partial run, or the
-streams between their 28-day rebuilds); or `missing`
+so last week's archive was copied over, and its entry keeps its own `built` date); `current` (not rebuilt in a partial run, or
+`streams`, `roads` or `fedland` between their 28-day rebuilds); or `missing`
 (failed with nothing to keep, so it's left out of `archives`).
+
+`fedland` is checked harder than the rest. PAD-US's service allows 60 big-shape requests a minute for everyone together and answers 429
+past that, so its records are asked for five at a time, one batch after another, with waits of over a minute (up to 15 for one request,
+and none after the build's first hour). The number of records must match the service's own count, and each must be found again in the
+finished archive. (PAD-US has a few slivers of zero acres along its units' edges. One with no shape even at full detail is counted as
+`empty` in `tiles.json`, one with under 500 square meters in Colorado's box, too thin for the
+tiles, as `slivers`.) If any of that fails, the published
+archive is kept; with none to keep, the whole build fails and nothing is published. Its query is `PADUS_SPOT` in `build/tiles.mjs`, the
+same as `RD.PADUS_SPOT` in the app's page: change them together.
 
 A layer can name a backup copy of its source. The `nps` trails do: the federal GeoPlatform copy, from September 2026, is used when
 the Park Service service fails or shrinks by more than half. In December 2026 that service lost about two thirds of the country's
@@ -73,7 +84,7 @@ trails, Rocky Mountain National Park's among them. A layer built from its backup
    archives should be cleared out now and then).
 
 To rebuild only some archives, run the workflow by hand with, for example, `land,cpw`; the others are copied from the site as they are.
-Naming `streams` there rebuilds the streams even before their 28 days are up.
+Naming `streams`, `roads` or `fedland` there rebuilds it even before its 28 days are up.
 
 ## Running it locally
 
@@ -83,7 +94,7 @@ TIPPECANOE=/path/to/tippecanoe node --test test/tiles.test.mjs
 node build/check.mjs https://greg-koch1.github.io/reel-estate-tiles/   # needs: npm install --no-save playwright
 ```
 
-The tests use stand-in services and a stand-in site (`test/fixtures.mjs`), build all six archives with the real tippecanoe, and read
+The tests use stand-in services and a stand-in site (`test/fixtures.mjs`), build all eight archives with the real tippecanoe, and read
 them back with `build/pmtiles-read.mjs` (a small PMTiles and vector-tile reader, checked against `tippecanoe-decode`). With Playwright
 installed they also run the browser check against a local server, including servers that ignore ranges or compress them.
 
@@ -93,5 +104,7 @@ installed they also run the browser check against a local server, including serv
 - Trails and roads: USDA Forest Service trails and Motor Vehicle Use Map, National Park Service trails, USGS National Digital Trails.
 - Land status: Bureau of Land Management Surface Management Agency data, public domain. BLM asks to be cited and for changes to be
   described: the boundaries here are simplified to about 2 m. These data are neither legal documents nor land surveys.
+- Federal land names: U.S. Geological Survey (USGS) Gap Analysis Project (GAP), 2025, Protected Areas Database of the United States
+  (PAD-US) 4.1: U.S. Geological Survey data release, https://doi.org/10.5066/P96WBCHS. Public domain. Boundaries simplified to about 2 m.
 - Habitat, special regulations, public access properties and wildlife: Colorado Parks and Wildlife. These maps are a product and property
   of CPW; interpret them with care, and they do not replace field studies.

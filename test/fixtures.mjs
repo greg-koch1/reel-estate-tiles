@@ -2,7 +2,7 @@
 // layer around Big South trailhead (40.62808, -105.80445) plus a few far away, with the fields the real services return.
 import {readFileSync, existsSync} from 'node:fs';
 import path from 'node:path';
-import {ARCHIVES, WILD} from '../build/tiles.mjs';
+import {ARCHIVES, WILD, PADUS_SPOT} from '../build/tiles.mjs';
 
 export const SPOT = [-105.80445, 40.62808];
 const box = ([x, y], r, props) => ({props, geometry: {type: 'Polygon', coordinates: [[[x - r, y - r], [x + r, y - r], [x + r, y + r], [x - r, y + r], [x - r, y - r]]]}});
@@ -45,6 +45,19 @@ export function layers() {
         [[-105.95, 40.50], [-105.65, 40.50], [-105.65, 40.75], [-105.95, 40.75], [-105.95, 40.50]],
         [[-105.79, 40.64], [-105.76, 40.64], [-105.76, 40.66], [-105.79, 40.66], [-105.79, 40.64]]]}},
       box([-108.6, 39.0], 0.2, {ADMIN_AGENCY_CODE: 'BLM', ADMIN_UNIT_NAME: 'Grand Junction Field Office'})
+    ],
+    // PAD-US: a wilderness over part of the forest around the spot; the forest has an inholding (a hole), an island of forest inside it and a
+    // second part to the south-west. Two records of one hatchery, a field office reaching past the state line, and a one-acre unit
+    fedland: [
+      {props: {FeatClass: 'Fee', Mang_Name: 'USFS', Des_Tp: 'NF', Unit_Nm: 'Roosevelt National Forest'}, geometry: {type: 'MultiPolygon', coordinates: [
+        [[[-105.95, 40.50], [-105.65, 40.50], [-105.65, 40.75], [-105.95, 40.75], [-105.95, 40.50]], [[-105.79, 40.64], [-105.79, 40.66], [-105.76, 40.66], [-105.76, 40.64], [-105.79, 40.64]]],
+        [[[-105.777, 40.648], [-105.773, 40.648], [-105.773, 40.652], [-105.777, 40.652], [-105.777, 40.648]]],
+        [[[-106.10, 40.40], [-106.05, 40.40], [-106.05, 40.45], [-106.10, 40.45], [-106.10, 40.40]]]]}},
+      box([-105.8044, 40.6285], 0.02, {FeatClass: 'Designation', Mang_Name: 'USFS', Des_Tp: 'WA', Unit_Nm: 'Comanche Peak  Wilderness Area'}),
+      box([-106.42, 39.215], 0.004, {FeatClass: 'Fee', Mang_Name: 'FWS', Des_Tp: 'FOTH', Unit_Nm: 'Leadville National Fish Hatchery'}),
+      box([-106.42, 39.215], 0.004, {FeatClass: 'Fee', Mang_Name: 'FWS', Des_Tp: 'FOTH', Unit_Nm: 'Leadville National Fish Hatchery'}),
+      box([-107.2, 41.2], 0.4, {FeatClass: 'Fee', Mang_Name: 'BLM', Des_Tp: 'PUB', Unit_Nm: 'Rawlins Field Office'}),
+      box([-107.14, 39.83], 0.0003, {FeatClass: 'Designation', Mang_Name: 'BLM', Des_Tp: 'WSA', Unit_Nm: 'Hack Lake Wilderness Study Area'})
     ],
     cutthroat: [box([-105.8044, 40.6285], 0.003, {OBJECTID: 11})],
     native: [box([-106.9, 38.9], 0.01, {OBJECTID: 12})],
@@ -93,6 +106,7 @@ export function urls() {
 }
 
 const WHERE = {
+  [PADUS_SPOT]: () => true,
   '1=1': () => true,
   's1_93_11 > -50': p => p.s1_93_11 > -50,
   "ACTIVITYCO IS NULL OR ACTIVITYCO NOT LIKE 'MD%'": p => p.ACTIVITYCO == null || !String(p.ACTIVITYCO).startsWith('MD')
@@ -104,14 +118,23 @@ function bbox(g) {
   return b;
 }
 
-// fetch for the ArcGIS services. opt.fail: {key: HTTP status, or an ArcGIS error message, or {times, status}}; opt.only: {key: ids kept};
+// a shape as Esri JSON has it: every ring in one list, outer rings clockwise and holes counter-clockwise, the holes first here
+function esriRings(g) {
+  const ccw = r => r.slice(1).reduce((a, p, i) => a + r[i][0] * p[1] - p[0] * r[i][1], 0) > 0, turn = (r, want) => (ccw(r) === want ? r : r.slice().reverse());
+  const polys = g.type === 'MultiPolygon' ? g.coordinates : [g.coordinates];
+  return [...polys.flatMap(p => p.slice(1).map(r => turn(r, true))), ...polys.map(p => turn(p[0], false))];
+}
+
+// fetch for the ArcGIS services. opt.busy: {key: n}, the next n requests to it answer 429, in turn as ArcGIS Online does (inside an ordinary
+// answer) and as a plain HTTP status; opt.short: {key: n}, it counts n more records than it has; opt.cut: {key: true}, it leaves the last record out of a
+// batch; opt.vanish: {key: ids}, records whose shape simplifying takes away. opt.fail: {key: HTTP status, or an ArcGIS error message, or {times, status}}; opt.only: {key: ids kept};
 // opt.heavy: {key: {ids, width}}: a gateway timeout (504) for asking more features at once, or listing a wider box, than that
 export function arcgis(data, opt = {}) {
   const byUrl = urls(), log = [], tries = {};
   const f = async (url, init = {}) => {
     const u = new URL(url), base = u.origin + u.pathname.replace(/\/query$/, ''), key = byUrl[base];
     const q = init.method === 'POST' ? new URLSearchParams(init.body) : u.searchParams;
-    log.push({key, url, method: init.method || 'GET', where: q.get('where'), ids: q.get('objectIds'), outFields: q.get('outFields'), idsOnly: q.get('returnIdsOnly') === 'true'});
+    log.push({key, url, method: init.method || 'GET', where: q.get('where'), ids: q.get('objectIds'), outFields: q.get('outFields'), idsOnly: q.get('returnIdsOnly') === 'true', whole: !q.has('maxAllowableOffset')});
     if (!key) return new Response('no such layer', {status: 404});
     const fail = opt.fail && opt.fail[key];
     if (fail != null) {
@@ -120,6 +143,7 @@ export function arcgis(data, opt = {}) {
       if (typeof fail === 'string') return Response.json({error: {code: 400, message: fail}});
       if (tries[key] <= fail.times) return new Response('busy', {status: fail.status});
     }
+    if (opt.busy && opt.busy[key] > 0) return opt.busy[key]-- % 2 ? new Response('busy', {status: 429}) : Response.json({error: {code: 429, message: 'Unable to perform operation. Too many large geometry non-cacheable requests.'}});
     const heavy = opt.heavy && opt.heavy[key];
     if (heavy && heavy.ids && q.get('objectIds') && q.get('objectIds').split(',').length > heavy.ids) return new Response('gateway timeout', {status: 504});
     if (heavy && heavy.width && q.get('geometry')) { const [w, , e] = q.get('geometry').split(',').map(Number); if (e - w > heavy.width) return new Response('gateway timeout', {status: 504}); }
@@ -128,13 +152,20 @@ export function arcgis(data, opt = {}) {
     if (!test) return Response.json({error: {code: 400, message: `unknown where: ${q.get('where')}`}});
     let feats = data[key].filter(x => test(x.props));
     if (opt.only && opt.only[key]) feats = feats.filter(x => opt.only[key].includes(x.id));
+    if (q.get('returnCountOnly') === 'true') return Response.json({count: feats.length + ((opt.short && opt.short[key]) || 0)});
     if (q.get('returnIdsOnly') === 'true') {
       const [w, s, e, n] = q.get('geometry').split(',').map(Number);
-      const hit = x => { if (!x.geometry) return true; const b = bbox(x.geometry); return b[0] <= e && b[2] >= w && b[1] <= n && b[3] >= s; };
+      const hit = x => { if (!x.geometry || !x.geometry.coordinates.flat().length) return true; const b = bbox(x.geometry); return b[0] <= e && b[2] >= w && b[1] <= n && b[3] >= s; };
       return Response.json({objectIdFieldName: 'OBJECTID', objectIds: feats.filter(hit).map(x => x.id)});
     }
     const ids = new Set(q.get('objectIds').split(',').map(Number)), out = q.get('outFields');
     const pick = p => (out === '*' ? {...p} : Object.fromEntries(out.split(',').filter(k => k in p).map(k => [k, p[k]])));
+    if (q.get('f') === 'json') {
+      const got = feats.filter(x => ids.has(x.id));
+      if (opt.cut && opt.cut[key]) got.pop();
+      const gone = x => q.has('maxAllowableOffset') && opt.vanish && opt.vanish[key] && opt.vanish[key].includes(x.id);
+      return Response.json({features: got.map(x => ({attributes: pick({OBJECTID: x.id, ...x.props}), geometry: {rings: gone(x) ? [] : esriRings(x.geometry).filter(r => r.length)}}))});
+    }
     return Response.json({type: 'FeatureCollection', features: feats.filter(x => ids.has(x.id)).map(x => ({type: 'Feature', id: x.id, properties: pick(x.props), geometry: x.geometry}))});
   };
   f.log = log;
