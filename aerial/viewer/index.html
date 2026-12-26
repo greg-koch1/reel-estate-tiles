@@ -1,0 +1,207 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Aerial test, Larimer County</title>
+<link rel="stylesheet" href="https://unpkg.com/maplibre-gl@5.24.1/dist/maplibre-gl.css">
+<style>
+  :root { --ink: #16202a; --paper: #fff; --line: #d5dbe0; --accent: #0b6e8f; }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; font: 14px/1.4 system-ui, 'Segoe UI', sans-serif; color: var(--ink); }
+  body { display: grid; grid-template-rows: auto 1fr; }
+  header { display: flex; flex-wrap: wrap; gap: 8px 18px; align-items: center; padding: 8px 12px; border-bottom: 1px solid var(--line); background: var(--paper); }
+  h1 { font-size: 15px; margin: 0; }
+  fieldset { border: 0; margin: 0; padding: 0; display: flex; gap: 10px; align-items: center; }
+  legend { float: left; margin-right: 8px; }
+  label { display: inline-flex; gap: 5px; align-items: center; cursor: pointer; }
+  #jumps { display: flex; flex-wrap: wrap; gap: 6px; flex-basis: 100%; }
+  button { font: inherit; padding: 4px 10px; border: 1px solid var(--line); border-radius: 6px; background: #f5f7f8; color: inherit; cursor: pointer; }
+  button:hover { border-color: var(--accent); }
+  :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  main { position: relative; overflow: hidden; min-height: 0; }
+  .map { position: absolute; inset: 0; }
+  #left { clip-path: inset(0 calc(100% - var(--x, 50%)) 0 0); }
+  /* the map underneath takes the drags; both follow each other */
+  #bar { position: absolute; top: 0; bottom: 0; left: var(--x, 50%); width: 3px; margin-left: -1.5px; background: #fff; box-shadow: 0 0 4px rgb(0 0 0 / .6); z-index: 3; }
+  #grip { position: absolute; top: 50%; left: 50%; width: 40px; height: 40px; margin: -20px; padding: 0; border-radius: 50%; border: 1px solid var(--line); background: #fff; cursor: ew-resize; touch-action: none; font-size: 16px; }
+  .side { position: absolute; top: 10px; z-index: 2; padding: 3px 9px; border-radius: 5px; background: rgb(255 255 255 / .92); font-weight: 600; pointer-events: none; }
+  #name-left { left: 10px; } #name-right { right: 54px; }
+  #read { position: absolute; left: 10px; bottom: 10px; z-index: 2; padding: 8px 11px; border-radius: 6px; background: rgb(255 255 255 / .94); max-width: calc(100% - 20px); font-variant-numeric: tabular-nums; }
+  #read div { display: flex; gap: 8px; } #read b { min-width: 94px; font-weight: 600; }
+  .cross { position: absolute; left: 50%; top: 50%; width: 14px; height: 14px; margin: -7px; z-index: 2; pointer-events: none; border: 2px solid #fff; border-radius: 50%; box-shadow: 0 0 3px #000; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Aerial test, Larimer County (NAIP 2023)</h1>
+  <fieldset id="qualities" hidden><legend>Quality</legend></fieldset>
+  <fieldset><legend>Show</legend>
+    <label><input type="checkbox" id="strips"> Strip outline</label>
+    <label><input type="checkbox" id="county" checked> County</label>
+    <label><input type="checkbox" id="photos"> Photos and flight dates</label>
+  </fieldset>
+  <nav id="jumps" aria-label="Places"></nav>
+</header>
+<main>
+  <div id="right" class="map"></div>
+  <div id="left" class="map"></div>
+  <div class="side" id="name-left">Satellite today (USGS)</div>
+  <div class="side" id="name-right">Aerial</div>
+  <div id="bar"><button id="grip" role="slider" aria-label="Compare" aria-valuemin="0" aria-valuemax="100" aria-valuenow="50">⇔</button></div>
+  <div class="cross"></div>
+  <div id="read" aria-live="polite"></div>
+</main>
+<script src="https://unpkg.com/maplibre-gl@5.24.1/dist/maplibre-gl.js"></script>
+<script>
+const PLACES = [
+  ['Poudre Park', 40.6905, -105.2975], ['Big South trailhead', 40.62808, -105.80445], ['Chambers Lake', 40.6047, -105.8492],
+  ['Joe Wright Reservoir', 40.540, -105.885], ['Moraine Park', 40.358, -105.598], ['Lawn Lake', 40.461, -105.625],
+  ['Red Feather Lakes', 40.805, -105.585], ['Horsetooth Reservoir', 40.565, -105.165], ['Carter Lake', 40.3528, -105.2170],
+  ['Fort Collins (the Poudre)', 40.598, -105.075]];
+const $ = id => document.getElementById(id);
+const BOUNDS = [-106.2, 40.25, -104.94, 41.0];
+const usgs = {type: 'raster', tileSize: 256, maxzoom: 16, attribution: 'USGS The National Map',
+  tiles: ['https://basemap.nationalmap.gov/arcgis/rest/services/USGSImageryOnly/MapServer/tile/{z}/{y}/{x}']};
+let quality = 75;
+const tileUrl = (z, q) => `${location.origin}/tiles/${z}-${q}/{z}/{x}/{y}.webp`;
+
+function style(aerial) {
+  const s = {version: 8, sources: {usgs}, layers: [{id: 'back', type: 'background', paint: {'background-color': '#dfe4e7'}},
+    {id: 'usgs', type: 'raster', source: 'usgs', paint: {'raster-fade-duration': 0}}]};
+  // each zoom is its own layer, so where 18 or 19 has no tile, 17 shows through
+  if (aerial) for (const z of [17, 18, 19]) {
+    s.sources['a' + z] = {type: 'raster', tileSize: 256, minzoom: z, maxzoom: z, bounds: BOUNDS, tiles: [tileUrl(z, quality)],
+      attribution: z === 17 ? 'USDA NAIP 2023' : ''};
+    s.layers.push({id: 'a' + z, type: 'raster', source: 'a' + z, paint: {'raster-fade-duration': 0}});
+  }
+  return s;
+}
+const start = {center: [PLACES[0][2], PLACES[0][1]], zoom: 16.5, maxZoom: 20, minZoom: 7, dragRotate: false, pitchWithRotate: false, touchPitch: false};
+const left = new maplibregl.Map({container: 'left', style: style(false), attributionControl: false, ...start});
+const right = new maplibregl.Map({container: 'right', style: style(true), ...start});
+right.addControl(new maplibregl.NavigationControl({showCompass: false}), 'top-right');
+right.addControl(new maplibregl.ScaleControl({unit: 'imperial'}), 'bottom-right');
+for (const m of [left, right]) m.touchZoomRotate.disableRotation();
+
+let moving = false;
+for (const [a, b] of [[left, right], [right, left]]) a.on('move', () => {
+  if (moving) return;
+  moving = true;
+  b.jumpTo({center: a.getCenter(), zoom: a.getZoom()});
+  moving = false;
+});
+
+// the slider
+const grip = $('grip'), main = document.querySelector('main');
+let at = 50;
+function slide(p) {
+  at = Math.max(0, Math.min(100, p));
+  main.style.setProperty('--x', at + '%');
+  grip.setAttribute('aria-valuenow', Math.round(at));
+}
+grip.addEventListener('pointerdown', e => grip.setPointerCapture(e.pointerId));
+grip.addEventListener('pointermove', e => {
+  if (!grip.hasPointerCapture(e.pointerId)) return;
+  const r = main.getBoundingClientRect();
+  slide((e.clientX - r.left) / r.width * 100);
+});
+grip.addEventListener('keydown', e => {
+  const d = {ArrowLeft: -2, ArrowRight: 2, Home: -100, End: 100}[e.key];
+  if (d) { slide(at + d); e.preventDefault(); }
+});
+
+// outlines, on both maps
+const load = name => fetch('/' + name).then(r => r.ok ? r.json() : Promise.reject(new Error(name)));
+const ready = m => new Promise(done => m.isStyleLoaded() ? done() : m.once('load', done));
+let scenes = [], marks = [];
+function show(id, on) { for (const m of [left, right]) if (m.getLayer(id)) m.setLayoutProperty(id, 'visibility', on ? 'visible' : 'none'); }
+async function outline(id, data, color, width) {
+  for (const m of [left, right]) {
+    await ready(m);
+    m.addSource(id, {type: 'geojson', data});
+    m.addLayer({id, type: 'line', source: id, layout: {visibility: $(id).checked ? 'visible' : 'none'}, paint: {'line-color': color, 'line-width': width}});
+  }
+  $(id).addEventListener('change', () => show(id, $(id).checked));
+}
+load('county.geojson').then(d => outline('county', d, '#ffffff', 2.5));
+load('strips.geojson').then(d => outline('strips', d, '#ffd23f', 1.6));
+load('scenes.json').then(d => {
+  scenes = d.map(s => {
+    const ring = s.footprint.coordinates[0], xs = ring.map(p => p[0]), ys = ring.map(p => p[1]);
+    return {...s, w: Math.min(...xs), e: Math.max(...xs), s: Math.min(...ys), n: Math.max(...ys)};
+  });
+  $('photos').addEventListener('change', dates);
+  read();
+  return outline('photos', {type: 'FeatureCollection', features: d.map(s => ({type: 'Feature', properties: {}, geometry: s.footprint}))}, '#ff7ad9', 1.6);
+});
+function dates() {
+  marks.forEach(m => m.remove());
+  marks = [];
+  if (!$('photos').checked || right.getZoom() < 10.5) return;
+  const b = right.getBounds();
+  for (const s of scenes) {
+    const c = [(s.w + s.e) / 2, (s.s + s.n) / 2];
+    if (!b.contains(c)) continue;
+    const el = document.createElement('div');
+    el.textContent = s.date;
+    el.style.cssText = 'padding:1px 6px;border-radius:4px;background:#ffffffe6;font-size:12px;pointer-events:none';
+    marks.push(new maplibregl.Marker({element: el}).setLngLat(c).addTo(right));
+  }
+}
+
+// the readout, for the ring in the middle of the map
+function tileAt(c, z) {
+  const n = 2 ** z, r = c.lat * Math.PI / 180;
+  return [z, Math.floor((c.lng + 180) / 360 * n), Math.floor((1 - Math.asinh(Math.tan(r)) / Math.PI) / 2 * n)];
+}
+const has = async (c, z) => { const [a, x, y] = tileAt(c, z); return (await fetch(`/tiles/${a}-${quality}/${a}/${x}/${y}.webp`)).status === 200; };
+let turn = 0;
+async function read() {
+  const mine = ++turn, c = right.getCenter(), zoom = right.getZoom();
+  const wanted = Math.min(19, Math.round(zoom + 1));  // 256-pixel tiles are one zoom deeper than the map's own zoom
+  const [h17, h18, h19] = await Promise.all([17, 18, 19].map(z => has(c, z)));
+  if (mine !== turn) return;
+  const best = wanted >= 19 && h19 ? 19 : wanted >= 18 && h18 ? 18 : wanted >= 17 && h17 ? 17 : Math.min(16, wanted);
+  const near = scenes.filter(s => c.lng > s.w && c.lng < s.e && c.lat > s.s && c.lat < s.n)
+    .sort((a, b) => Math.hypot(c.lng - (a.w + a.e) / 2, c.lat - (a.s + a.n) / 2) - Math.hypot(c.lng - (b.w + b.e) / 2, c.lat - (b.s + b.n) / 2))[0];
+  const rows = [['Map zoom', zoom.toFixed(1)], ['Imagery', best >= 17 ? `zoom ${best}, NAIP 2023` : `zoom ${best}, USGS (Aerial starts when you zoom in)`],
+    ['Strips', h19 ? 'inside' : 'outside'], ['Flown', near ? near.date : '–'], ['Center', `${c.lat.toFixed(5)}, ${c.lng.toFixed(5)}`]];
+  $('read').replaceChildren(...rows.map(([k, v]) => {
+    const d = document.createElement('div'), b = document.createElement('b');
+    b.textContent = k;
+    d.append(b, v);
+    return d;
+  }));
+}
+right.on('moveend', () => { read(); dates(); });
+left.on('moveend', read);
+right.on('load', read);
+
+// the qualities there are archives for; with only one there is nothing to choose
+function pick(q) {
+  quality = q;
+  for (const z of [17, 18, 19]) right.getSource('a' + z).setTiles([tileUrl(z, q)]);
+  read();
+}
+load('qualities.json').then(async list => {
+  await ready(right);
+  if (!list.includes(quality)) pick(list[0]);
+  $('qualities').hidden = list.length < 2;
+  for (const q of list) {
+    const box = document.createElement('input'), label = document.createElement('label');
+    Object.assign(box, {type: 'radio', name: 'q', value: q, checked: q === quality, onchange: () => pick(q)});
+    label.append(box, ' ' + q);
+    $('qualities').append(label);
+  }
+});
+for (const [name, lat, lng] of PLACES) {
+  const b = document.createElement('button');
+  b.textContent = name;
+  b.onclick = () => right.jumpTo({center: [lng, lat], zoom: 16.5});
+  $('jumps').append(b);
+}
+window.viewer = {left, right, slide};
+</script>
+</body>
+</html>

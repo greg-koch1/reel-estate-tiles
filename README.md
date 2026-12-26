@@ -99,6 +99,12 @@ trails, Rocky Mountain National Park's among them. A layer built from its backup
 To rebuild only some archives, run the workflow by hand with, for example, `land,cpw`; the others are copied from the site as they are.
 Naming `streams`, `roads` or `fedland` there rebuilds it even before its 28 days are up.
 
+## Aerial test
+
+[`aerial/`](aerial/README.md) is separate from the weekly build: Python tools that cut USDA NAIP 2023 aerial photos of Larimer County into three
+PMTiles archives (zooms 17, 18 and 19) on a PC and upload them to the same R2 bucket, under `aerial/`. Only dev.topotrout.com uses them.
+They aren't in `tiles.json`, the weekly build never touches them, and no workflow runs for that folder.
+
 ## Running it locally
 
 ```sh
